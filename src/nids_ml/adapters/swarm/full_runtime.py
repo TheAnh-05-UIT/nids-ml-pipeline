@@ -10,12 +10,13 @@ import time
 from types import SimpleNamespace
 
 from .contract import encode_weights,fresh_output,read_artifact,sha,validate_artifact,write_json,require,PARTICIPANTS
-from .full_job import FullTemplate,full_context,samples_for
+from .full_job import FullTemplate,full_context,samples_for,validate_plan_binding
 from .job import http_request
 from .client import send_receipt
 from .batch_client import RoundBudget
 from nids_ml.storage.planned import PlanBank,PlannedReader
 from nids_ml.training.batched import StreamTrainer,TrainingLimits,evaluate
+from nids_ml.training.full_plan import MAX_ROUNDS,schedule
 from nids_ml.pcap.decoder import regular_file
 
 
@@ -53,12 +54,15 @@ def run_controller(cfg,output,bind,port):
     from swop.controller_io import Journal,ensure
     from swop.controller_receipts import ReceiptStore,ReceiptServer,FIELDS
     from .controller import CNNController
-    target=fresh_output(output);target.mkdir();journal=Journal(target/'events.jsonl')
-    # The larger orchestration profile lives here; external SWOP config/source is unchanged.
+    round_count=cfg['total_rounds']
+    require(type(round_count) is int and 1<=round_count<=MAX_ROUNDS,'FULL_CONTROLLER_ROUNDS')
+    require(len(schedule(cfg['pool_counts'],cfg['subset_cap'],cfg['passes'])[1])==round_count,
+            'FULL_JOB_COVERAGE')
+    # Validate common SWOP settings before attaching the full-pool round IDs.
     probe=ControllerConfig(cfg['sn_url'],cfg['peers'],samples_for(cfg,1),cfg['job_id'],cfg['model_id'],
         cfg['initial_sha256'],cfg['run_id'],(1,),cfg['startup_timeout'],cfg['round_timeout'],
         cfg['poll_interval'],cfg['request_timeout'],2)
-    config=SimpleNamespace(**dict(asdict(probe),round_ids=tuple(range(1,cfg['total_rounds']+1))))
+    config=SimpleNamespace(**dict(asdict(probe),round_ids=tuple(range(1,round_count+1))))
     class FullReceipts(ReceiptStore):
         def accept(self,body):
             with self.lock:
@@ -80,8 +84,14 @@ def run_controller(cfg,output,bind,port):
                 self.journal.event('CLIENT_COMPLETED',receipt=body);self.items[key]=dict(body)
                 return dict(protocol_version=1,replayed=False)
     class FullController(CNNController):
-        maximum_rounds=cfg['total_rounds']
+        maximum_rounds=round_count
         transfer_context=staticmethod(full_context)
+    # Start/end, then intent, create, one receipt per peer, and completion per round.
+    mandatory_events=2+round_count*(3+len(config.peers))
+    # Allow one GET retry sequence per round in aggregate; larger retry bursts remain bounded.
+    retry_allowance=round_count*config.get_retries
+    target=fresh_output(output);target.mkdir()
+    journal=Journal(target/'events.jsonl',max_events=max(20_000,mandatory_events+retry_allowance))
     server=None
     try:
         receipts=FullReceipts(config,journal)
@@ -94,22 +104,25 @@ def run_controller(cfg,output,bind,port):
                       label_provenance='MIXED_EXPLICIT_PER_SOURCE',independent_ground_truth_verified=False)
         write_json(target/'result.json',result);return result
     except BaseException as error:
-        write_json(target/'FAILED.json',dict(error=str(error),automatic_retry=False));raise
+        try:
+            write_json(target/'FAILED.json',dict(error=str(error),automatic_retry=False))
+        except OSError as record_error:
+            error.add_note(f'FAILED.json write failed: {record_error}')
+        raise
     finally:
         if server:server.close()
         journal.close()
 
 
 def run_client(cfg,peer,plan,output,*,workspace,policy_path,policy_sha,sources=None):
-    from user_tf.exchange import MLExchangeClient,ModelExchangeError
-    from nids_ml.models.flow_cnn import runtime_info
     client_id=PARTICIPANTS.index(peer)
     bank=PlanBank(plan,workspace,client_id,policy_path=policy_path,policy_sha=policy_sha,sources=sources)
     m=bank.manifest
-    require(m['plan_id']==cfg['plan_id'] and m['clients'][str(client_id)]['train_counts']==cfg['pool_counts'][str(client_id)]
-            and m['total_rounds']==cfg['total_rounds'],'FULL_PLAN_JOB_BINDING')
+    validate_plan_binding(cfg,m)
     require(not m['missing_requested_families'] or cfg['missing_families_accepted'],'FULL_FAMILIES_NOT_ACCEPTED')
     bank.preflight()
+    from user_tf.exchange import MLExchangeClient,ModelExchangeError
+    from nids_ml.models.flow_cnn import runtime_info
     target=fresh_output(output);target.mkdir();budget=RoundBudget(target,FullTrainingLimits());completed=0;passes=[]
     try:
         trainer=FullTrainer(FullTemplate(cfg['plan_id']),target,cfg['seed'])
@@ -140,8 +153,9 @@ def run_client(cfg,peer,plan,output,*,workspace,policy_path,policy_sha,sources=N
                     if not any(code in str(error) for code in ('Stale round','SN_UNAVAILABLE')):raise
                 time.sleep(cfg['poll_interval'])
             budget.deadline=time.monotonic()+cfg['round_timeout']
+            expected_samples=samples_for(cfg,rid)
             with closing(bank.reader('train',round_id=rid,scratch=target,budget=budget)) as reader:
-                require(len(reader)==samples_for(cfg,rid)[peer],'FULL_ROUND_CONTRIBUTION_COUNT')
+                require(len(reader)==expected_samples[peer],'FULL_ROUND_CONTRIBUTION_COUNT')
                 trainer.reader=reader;trainer.transfer_context=full_context(epoch,rid,peer,'local')
                 result=sdk.train_round(trainer,reader,None,rid,epochs=1,batch_size=cfg['batch_size'],
                                       timeout=cfg['round_timeout'],checkpoint_dir=None)
@@ -150,7 +164,7 @@ def run_client(cfg,peer,plan,output,*,workspace,policy_path,policy_sha,sources=N
             with (target/f'round-{rid}-global.iutfw').open('xb') as stream:stream.write(raw)
             message=sdk.request('GET',f'/v1/ml/global/{rid}')
             require(message['weights_sha256']==sha(raw) and set(message['contributions'])==set(PARTICIPANTS)
-                    and all(message['contributions'][p]['samples']==samples_for(cfg,rid)[p] for p in PARTICIPANTS),
+                    and all(message['contributions'][p]['samples']==expected_samples[p] for p in PARTICIPANTS),
                     'FULL_GLOBAL_CONTRIBUTIONS')
             write_json(target/f'round-{rid}-global-message.json',message)
             if rid%m['rounds_per_pass']==0:

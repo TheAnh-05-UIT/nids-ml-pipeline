@@ -143,6 +143,8 @@ def validate_inputs(values,config):
         raise ModelContractError('Expected float32 batch with fixed packet/feature/channel axes')
     if not 1<=x.shape[0]<=128 or not np.isfinite(x).all():
         raise ModelContractError('Invalid batch size or nonfinite input')
+    if x.min()<0 or x.max()>1:
+        raise ModelContractError('Expected normalized flow features in [0, 1]')
     return x
 
 

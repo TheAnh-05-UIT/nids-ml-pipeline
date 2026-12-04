@@ -13,9 +13,9 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = (
-    'nids_ml', 'nids_ml.data', 'nids_ml.preprocessing', 'nids_ml.models',
+    'nids_ml', 'nids_ml.data', 'nids_ml.models',
     'nids_ml.training', 'nids_ml.evaluation', 'nids_ml.adapters',
-    'nids_ml.adapters.federated', 'nids_ml.adapters.swarm', 'nids_ml.continual',
+    'nids_ml.adapters.swarm',
     'nids_ml.eda', 'nids_ml.pcap', 'nids_ml.flows', 'nids_ml.labeling',
     'nids_ml.alignment', 'nids_ml.validation', 'nids_ml.cli',
     'nids_ml.storage', 'nids_ml.storage.hdf5',

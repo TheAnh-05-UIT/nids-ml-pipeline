@@ -3,10 +3,10 @@ from pathlib import Path
 import json
 
 from .contract import PARTICIPANTS,read_artifact,sha,validate_artifact,unpack_message,require
-from .full_job import FullTemplate,full_context,samples_for
+from .full_job import FullTemplate,full_context,samples_for,validate_plan_binding
 from nids_ml.pcap.decoder import regular_file
 from nids_ml.flows.mapped import read_manifest
-from nids_ml.training.full_plan import identity,POLICY
+from nids_ml.training.full_plan import POLICY
 
 
 def read(path):
@@ -19,12 +19,7 @@ def verify_exchange(cfg,controller,client_a,client_b,plan):
     controller=Path(controller);directories=dict(zip(PARTICIPANTS,map(Path,(client_a,client_b))))
     spec=FullTemplate(cfg['plan_id'])
     manifest=read_manifest(plan)
-    require(manifest['plan_id']==identity(manifest)==cfg['plan_id']
-            and manifest['policy']==POLICY
-            and manifest['total_rounds']==cfg['total_rounds']
-            and manifest['passes']==cfg['passes']
-            and all(manifest['clients'][str(i)]['train_counts']==cfg['pool_counts'][str(i)] for i in (0,1)),
-            'FULL_REPLAY_PLAN_BINDING')
+    validate_plan_binding(cfg,manifest,reason='FULL_REPLAY_PLAN_BINDING')
     require(not (controller/'FAILED.json').exists(),'FULL_CONTROLLER_FAILED')
     control=read(controller/'result.json')
     require(control['status']=='PASS' and control['plan_id']==cfg['plan_id'] and control['model_id']==spec.identity

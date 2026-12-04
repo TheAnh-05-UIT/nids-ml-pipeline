@@ -8,10 +8,11 @@ import sqlite3
 from uuid import uuid4
 
 from .contract import CNNTemplate,PARTICIPANTS,context,encode_weights,fresh_output,read_artifact,root_url,sha,validate_artifact,write_json,require
+from nids_ml.flows.mapped import read_manifest
 from nids_ml.labeling.contracts import strict_json
 from nids_ml.pcap.decoder import regular_file
 from nids_ml.storage.planned import PlanBank
-from nids_ml.training.full_plan import schedule,MAX_ROUNDS
+from nids_ml.training.full_plan import FORMAT as PLAN_FORMAT,MAX_ROUNDS,POLICY,identity,schedule,span
 
 FORMAT='nids-full-pool-swarm-job/1.0.0'
 
@@ -35,8 +36,21 @@ class FullTemplate(CNNTemplate):
 
 def samples_for(cfg,rid):
     require(type(rid) is int and 1<=rid<=cfg['total_rounds'],'FULL_JOB_ROUND')
-    _,rows=schedule(cfg['pool_counts'],cfg['subset_cap'],cfg['passes'])
-    return {peer:sum(p['samples'] for p in rows[rid-1]['clients'][str(i)].values()) for i,peer in enumerate(PARTICIPANTS)}
+    # The loader validates the schedule once. Each pass uses the same class slices.
+    rounds=cfg['total_rounds']//cfg['passes']
+    slot=(rid-1)%rounds
+    return {peer:sum(span(n,rounds,slot)[1] for n in cfg['pool_counts'][str(i)].values())
+            for i,peer in enumerate(PARTICIPANTS)}
+
+
+def validate_plan_binding(cfg,manifest,*,reason='FULL_PLAN_JOB_BINDING'):
+    schedule_fields=('subset_cap','passes','rounds_per_pass','total_rounds')
+    require(manifest['format']==PLAN_FORMAT and manifest['policy']==POLICY
+            and manifest['training_ready'] is True and manifest['training'] is False
+            and manifest['plan_id']==cfg['plan_id']==identity(manifest)
+            and all(type(manifest[key]) is int and manifest[key]==cfg[key] for key in schedule_fields)
+            and {client:entry['train_counts'] for client,entry in manifest['clients'].items()}==cfg['pool_counts'],
+            reason)
 
 
 def load_job(path):
@@ -108,6 +122,7 @@ def main(argv=None):
     inspect=commands.add_parser('inspect');inspect.add_argument('--client',type=int,choices=(0,1),required=True)
     for sub in (prepare,setup):sub.add_argument('--seed',type=int,default=42)
     validate=commands.add_parser('validate');validate.add_argument('--config',required=True)
+    validate.add_argument('--plan',help='Check that the bootstrap job matches this plan directory')
     verify=commands.add_parser('verify');verify.add_argument('--config',required=True)
     verify.add_argument('--plan',required=True)
     for name in ('controller','client-a','client-b'):verify.add_argument('--'+name,required=True)
@@ -120,6 +135,7 @@ def main(argv=None):
         if role in ('sl','client'):sub.add_argument('--peer-id',choices=PARTICIPANTS,required=True)
         if role in ('sl','controller'):
             sub.add_argument('--bind',default='127.0.0.1');sub.add_argument('--port',type=int,required=True)
+            sub.add_argument('--plan',help='Validate the plan binding before opening a listener')
         if role!='sl':sub.add_argument('--output',required=True)
     client=roles[1]
     evaluate=commands.add_parser('evaluate');evaluate.add_argument('--checkpoint',required=True)
@@ -153,13 +169,15 @@ def main(argv=None):
                 sources=sources,split=a.split,threshold=a.threshold,evaluate_test_approved=a.evaluate_test_approved)
         elif a.command=='aggregate-evaluation':
             from nids_ml.evaluation.full_plan import combine
-            from nids_ml.flows.mapped import read_manifest
             from .full_verify import read
             report=combine(read_manifest(a.plan),[read(a.client_a),read(a.client_b)])
             target=fresh_output(a.output);target.mkdir();write_json(target/'metrics.json',report)
         else:
             cfg=load_job(a.config)
             report=dict(status='VALID' if a.command=='validate' else 'DRY_RUN',plan_id=cfg['plan_id'],total_rounds=cfg['total_rounds'],network_actions=[])
+            if a.command in ('validate','sl','controller') and a.plan is not None:
+                validate_plan_binding(cfg,read_manifest(a.plan))
+                report['plan_binding']='VALID'
             if a.command=='verify':
                 from .full_verify import verify_exchange
                 report=verify_exchange(cfg,a.controller,a.client_a,a.client_b,a.plan)

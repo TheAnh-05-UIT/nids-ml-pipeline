@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'src'))
@@ -52,6 +53,19 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_checkpoint_schema_export(self):
         self.assertEqual(json.loads((ROOT/'contracts/flow-cnn-checkpoint.schema.json').read_text()),checkpoint_schema())
+
+    def test_flow_input_requires_normalized_values(self):
+        import numpy as np
+
+        config=configuration()
+        x=np.zeros((1,20,11,1),dtype=np.float32)
+        with patch('nids_ml.models.flow_cnn.backend',return_value=(np,None)):
+            x[0,0,0,0]=1.
+            self.assertIs(validate_inputs(x,config),x)
+            for invalid in (-0.01,1.01):
+                x[0,0,0,0]=invalid
+                with self.subTest(invalid=invalid),self.assertRaisesRegex(ModelContractError,'normalized'):
+                    validate_inputs(x,config)
 
 
 class FrameworkTests(unittest.TestCase):

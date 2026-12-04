@@ -1,19 +1,25 @@
 """Small synthetic mixed-provenance plans; never dataset or board training results."""
 from collections import Counter
-from contextlib import closing
+from contextlib import closing,redirect_stdout
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tests')]
 import test_partitioned_training as mapped
 import test_temporal_catalog as temporal
 from nids_ml.labeling.contracts import canonical_bytes
+from nids_ml.adapters.swarm.contract import encode_weights,sha
+from nids_ml.adapters.swarm.full_job import FORMAT as JOB_FORMAT,FullTemplate,main,samples_for
+from nids_ml.adapters.swarm.full_runtime import run_client
 from nids_ml.storage.planned import PlanBank
-from nids_ml.training.full_plan import compile_plan,schedule,span,REF
+from nids_ml.training.full_plan import FORMAT as PLAN_FORMAT,POLICY,compile_plan,identity,schedule,span,REF
 
 
 class FullPlanTests(unittest.TestCase):
@@ -111,6 +117,53 @@ class FullPlanTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_cli_rejects_plan_with_same_total_rounds_but_different_schedule(self):
+        import numpy as np
+
+        counts={str(client):{'0':4,'1':4} for client in (0,1)}
+        plan=dict(format=PLAN_FORMAT,policy=POLICY,training_ready=True,training=False,
+                  clients={k:{'train_counts':v} for k,v in counts.items()},
+                  subset_cap=4,passes=1,rounds_per_pass=2,total_rounds=2)
+        plan['plan_id']=identity(plan)
+        spec=FullTemplate(plan['plan_id'])
+        raw=encode_weights([np.zeros(shape,dtype='<f4') for _,shape in spec.tensors],template=spec)
+        cfg=dict(format=JOB_FORMAT,run_id='a'*32,job_id='nids-full-'+'a'*32,
+                 plan_id=spec.plan_id,model_id=spec.identity,initial_weights='initial.iutfw',initial_sha256=sha(raw),
+                 sn_url='http://127.0.0.1:8000',peers={'sl-a':'http://127.0.0.1:9001','sl-b':'http://127.0.0.1:9002'},
+                 controller_url='http://127.0.0.1:9600',pool_counts=counts,subset_cap=4,passes=1,
+                 rounds_per_pass=2,total_rounds=2,batch_size=4,seed=42,request_timeout=1.,poll_interval=.25,
+                 round_timeout=15.,startup_timeout=15.,missing_families_accepted=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp);(path/'initial.iutfw').write_bytes(raw)
+            (path/'manifest.json').write_bytes(canonical_bytes(plan))
+            job=path/'job.json'
+            for current,status in ((cfg,0),(dict(cfg,subset_cap=8,passes=2,rounds_per_pass=1),2)):
+                job.write_bytes(canonical_bytes(current))
+                output=io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main(['validate','--config',str(job),'--plan',str(path)]),status)
+                if status:
+                    self.assertEqual(json.loads(output.getvalue())['error'],'FULL_PLAN_JOB_BINDING')
+                    with patch('nids_ml.adapters.swarm.full_runtime.PlanBank') as bank:
+                        bank.return_value.manifest=plan
+                        with self.assertRaisesRegex(ValueError,'FULL_PLAN_JOB_BINDING'):
+                            run_client(current,'sl-a',path,path/'output',workspace=path,
+                                       policy_path=None,policy_sha=None)
+                        bank.return_value.preflight.assert_not_called()
+                    self.assertFalse((path/'output').exists())
+                else:
+                    self.assertEqual(json.loads(output.getvalue())['plan_binding'],'VALID')
+
+    def test_sample_counts_use_one_slot_and_match_the_schedule_over_multiple_passes(self):
+        counts={'0':{'0':7,'1':12},'1':{'0':6,'1':14}}
+        rounds,rows=schedule(counts,cap=8,passes=3)
+        cfg=dict(pool_counts=counts,subset_cap=8,passes=3,total_rounds=len(rows),rounds_per_pass=rounds)
+        with patch('nids_ml.adapters.swarm.full_job.schedule',side_effect=AssertionError('recomputed schedule')):
+            for row in rows:
+                expected={f'sl-{p}':sum(part['samples'] for part in row['clients'][str(i)].values())
+                          for i,p in enumerate(('a','b'))}
+                self.assertEqual(samples_for(cfg,row['round_id']),expected)
+
     def test_616446_per_node_has_151_rounds_and_no_tail_drop(self):
         counts={'0':{'0':76676,'1':539770},'1':{'0':76676,'1':539770}}
         n,rows=schedule(counts);self.assertEqual(n,151)
