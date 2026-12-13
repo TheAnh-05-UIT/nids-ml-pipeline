@@ -1,32 +1,56 @@
-# Tiền xử lý dữ liệu nghiên cứu
+# Tiền xử lý dữ liệu mạng
+
+Demo trong [Quickstart](QUICKSTART.md) dùng dữ liệu tổng hợp. Quy trình dưới đây dành cho **dữ liệu thật được cấp quyền**, cần PCAP đúng phiên bản, cấu hình gán nhãn, TShark xác minh được bằng SHA-256, đủ tài nguyên và Python 3.11. Bước ghi HDF5 cần NumPy và h5py từ nhóm phụ thuộc `hdf5` hoặc `cnn`.
+
+| Giai đoạn | Đầu vào và cách xử lý | Đầu ra và nơi đọc mã |
+|---|---|---|
+| Giải mã | TShark đọc PCAP, trích xuất thời gian, địa chỉ, giao thức và trường vận chuyển | Metadata gói tin. [Bộ giải mã](../src/nids_ml/pcap/decoder.py) |
+| Gán nhãn | Edge-IIoTset đối chiếu cặp PCAP/CSV theo nội dung và thời gian. MQTT dùng nhãn theo bản ghi và kịch bản đã khai trong policy | Nhãn có nguồn gốc và trạng thái đối chiếu. [Alignment](../src/nids_ml/cli/full_alignment.py) · [Policy MQTT](../src/nids_ml/labeling/scenario.py) |
+| Tạo luồng và cửa sổ | Chuẩn hóa bộ 5 hai chiều, xét thời gian cùng thứ tự gốc, lấy tối đa 20 gói mỗi luồng trong cửa sổ | Metadata luồng và 11 đặc trưng. [Mapped flows](../src/nids_ml/flows/mapped.py) · [Đặc trưng](../src/nids_ml/flows/features.py) |
+| Tạo tensor | Chuẩn hóa cột theo mẫu số cố định, thêm hàng 0 nếu thiếu | Tensor float32 `20 × 11 × 1`, ghi HDF5 và manifest. [Lưu trữ](../src/nids_ml/storage/shards.py) |
+| Lập catalog | Kiểm tra checksum, nhãn và trùng lặp. Chia tập và phân bổ nhóm kết nối theo quy tắc nghiên cứu | Catalog chỉ mục và thông tin phân chia. [Catalog](../src/nids_ml/data/catalog.py) |
+
+### Ví dụ minh họa
+
+Trong đường Edge đã gán nhãn, thứ tự xử lý là thời điểm tăng dần rồi thứ tự gốc. Mốc cửa sổ lấy từ gói đầu tiên của cửa sổ trong bản ghi. Nếu nó ở giây 0 thì gói ở đúng giây 10 còn thuộc cửa sổ này, gói sau giây 10 bắt đầu cửa sổ mới. Trong cùng cửa sổ, gói TCP từ A:5000 đến B:1883 và gói trả về từ B:1883 đến A:5000 có cùng khóa luồng. Nếu luồng chỉ có hai gói ở giây 2 và 3, hai hàng đầu chứa các đặc trưng của chúng và 18 hàng sau bằng 0. Cột Time của hai hàng là 0 và 0,1 sau chuẩn hóa, vì thời gian của luồng tính từ gói đầu trong cửa sổ. Quy trình còn kiểm tra dữ liệu và nhãn ở cấp cửa sổ, kể cả lỗi có thể nằm sau giới hạn 20 gói.
 
 ## Edge-IIoTset
 
-Gán nhãn dựa trên CSV đối chiếu theo nội dung và thời gian. Kiểm PCAP, CSV, TShark và manifest trước khi mapping. Đặt `CASE` theo profile đã duyệt, `TSHARK` theo executable đã pin và `TSHARK_SHA` theo hash đã xác minh. Từ root NIDS:
+Đặt PCAP và CSV đúng tên, phiên bản và đường dẫn dưới `data/raw/` theo [manifest ví dụ](../configs/multi-attack-pcap-v1.json). Ví dụ sau chọn mục `ddos-http`. Thay `CASE` nếu đã chuẩn bị một mục khác trong manifest. **Từ root NIDS trên Linux ARM64**, dùng Bash. Launcher mapping yêu cầu đúng TShark ARM64 đã ghim. Bước đầu chỉ kiểm input và tài nguyên.
 
 ```bash
-bash scripts/node_mapping.sh --case "$CASE" --output artifacts/runs/repro-map
-bash scripts/node_mapping.sh --case "$CASE" --output artifacts/runs/repro-map --execute
-python -B scripts/run_flows.py decode --mapping artifacts/runs/repro-map --tshark "$TSHARK" --tshark-sha256 "$TSHARK_SHA" --output artifacts/runs/repro-cache
-python -B scripts/run_flows.py export --cache artifacts/runs/repro-cache --output artifacts/runs/repro-hdf5
-python -B scripts/run_flows.py inspect --dataset artifacts/runs/repro-hdf5 --batch-size 64
+set -e
+CASE=ddos-http
+TSHARK="$(readlink -f "$(command -v tshark)")"
+read -r -p 'SHA-256 của TShark từ hồ sơ đã xác minh: ' TSHARK_SHA
+RUN="artifacts/runs/edge-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+bash scripts/node_mapping.sh --case "$CASE" --output "$RUN-map"
+bash scripts/node_mapping.sh --case "$CASE" --output "$RUN-map" --execute
+python3 -B scripts/run_flows.py decode --mapping "$RUN-map" --tshark "$TSHARK" --tshark-sha256 "$TSHARK_SHA" --output "$RUN-cache"
+python3 -B scripts/run_flows.py export --cache "$RUN-cache" --output "$RUN-hdf5"
+python3 -B scripts/run_flows.py inspect --dataset "$RUN-hdf5" --batch-size 64
 ```
 
-Lệnh đầu preflight chỉ đọc. Decode giữ source ordinal. Processing dùng `(timestamp_ns, source_ordinal)`, canonical 5-tuple hai chiều. Vòng cửa sổ mới khi timestamp lớn hơn anchor + 10 giây. Lấy 20 packet đầu, zero padding nếu thiếu. Cửa sổ có nhãn không bảo đảm được cách ly, kể cả khi packet lỗi nằm sau giới hạn 20. [Mapped source](../src/nids_ml/flows/mapped.py) · [Đặc trưng](CNN_MODEL.md)
+Dùng Python 3.11 đã cài gói HDF5 làm `python3`. Nếu môi trường khác, tra `python -B scripts/audit_full_pair.py --help` và đối chiếu điều kiện của bản TShark tương ứng.
 
 ## MQTT
 
-Dùng policy gắn source ID, SHA của release và nhãn scenario. Stream là binary, chạy bằng Bash với `pipefail`.
+Chuẩn bị PCAP cùng policy đúng phiên bản và mã nguồn dữ liệu trong policy. Lấy checksum TShark và policy từ hồ sơ đã được xác minh. Từ root NIDS, dùng Bash với môi trường Python đã cài HDF5. Luồng giữa hai lệnh là dữ liệu nhị phân.
 
 ```bash
-set -o pipefail
-python -B scripts/run_flows.py scenario-stream --policy "$POLICY" --policy-sha256 "$POLICY_SHA" --source-id "$SOURCE_ID" --pcap "$PCAP" --tshark "$TSHARK" --tshark-sha256 "$TSHARK_SHA" --output artifacts/runs/mqtt-decode \
-  | python -B scripts/run_flows.py scenario-export --policy "$POLICY" --policy-sha256 "$POLICY_SHA" --source-id "$SOURCE_ID" --output artifacts/runs/mqtt-hdf5
-python -B scripts/run_flows.py scenario-inspect --policy "$POLICY" --policy-sha256 "$POLICY_SHA" --dataset artifacts/runs/mqtt-hdf5
+set -eo pipefail
+read -r -p 'Đường dẫn policy MQTT: ' POLICY
+read -r -p 'SHA-256 của policy: ' POLICY_SHA
+read -r -p 'Mã nguồn dữ liệu trong policy: ' SOURCE_ID
+read -r -p 'Đường dẫn PCAP: ' PCAP
+TSHARK="$(command -v tshark)"
+read -r -p 'SHA-256 của TShark: ' TSHARK_SHA
+RUN="artifacts/runs/mqtt-$(python -c 'import uuid; print(uuid.uuid4().hex)')"
+python -B scripts/run_flows.py scenario-stream --policy "$POLICY" --policy-sha256 "$POLICY_SHA" --source-id "$SOURCE_ID" --pcap "$PCAP" --tshark "$TSHARK" --tshark-sha256 "$TSHARK_SHA" --output "$RUN-decode" \
+  | python -B scripts/run_flows.py scenario-export --policy "$POLICY" --policy-sha256 "$POLICY_SHA" --source-id "$SOURCE_ID" --output "$RUN-hdf5"
+python -B scripts/run_flows.py scenario-inspect --policy "$POLICY" --policy-sha256 "$POLICY_SHA" --dataset "$RUN-hdf5"
 ```
 
-Kiểm exit code và manifest của cả hai stage. Giữ cache chưa hoàn thành ở ngoài catalog.
+## Chia tập và tránh rò rỉ
 
-## QC và split
-
-Đối chiếu manifest, tensors, sample counts và label provenance. Catalog loại tensor trùng và ngăn connection group đi qua các split. Cân bằng chỉ chọn từ Training pool đã xác minh. Client owner khác nhau giữa IID và Non-IID, train union giữ nguyên. Lịch theo nguồn và family được tạo sau partition và đóng băng trước train. Xem lệnh và prerequisites của [tái lập](REPRODUCIBILITY.md). Các lệnh raw ở trên đã đối chiếu source và parser. Lần chuẩn hóa không chạy raw dataset.
+Xác minh manifest và số lượng mẫu ở mỗi bước. Các tensor trùng hoặc nhãn mâu thuẫn có thể làm sai lệch đánh giá. Giữ các mẫu cùng nhóm kết nối trong cùng một tập để tránh tình huống mô hình học một phần kết nối và được đánh giá bằng phần còn lại. Với Swarm, nhóm dùng để huấn luyện chỉ giao cho một client. Cân bằng và lên lịch chỉ dùng Training. Validation và Final Test được giữ theo cấu hình đã công bố. Hai cách phân bổ IID và Non-IID dùng cùng tập Training tổng thể trong nghiên cứu cuối. Xem [tái lập nghiên cứu](REPRODUCIBILITY.md) để biết đầu vào cần chuẩn bị riêng.
