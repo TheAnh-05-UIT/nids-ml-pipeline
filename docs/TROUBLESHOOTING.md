@@ -1,14 +1,14 @@
-# Xử lý lỗi
+# Xử lý lỗi NIDS
 
-| Triệu chứng | Kiểm tra |
+| Triệu chứng | Việc cần kiểm tra |
 |---|---|
-| Framework version mismatch | Kiểm Python 3.11, TF 2.15.1, Keras 2.15.0, NumPy 1.26.4, h5py 3.16.0 và wheel theo nền tảng |
-| TShark không có hoặc PCAP bị từ chối | Kiểm executable và SHA pin, source identity, decoder profile và disk/RAM |
-| Mapping lỗi | Kiểm PCAP/CSV đúng cặp và content/time witness. Giữ quarantine |
-| HDF5 hoặc tensor mismatch | Kiểm checksum, schema, dtype, normalization, owner và schedule |
-| Checkpoint không load | So descriptor và phân biệt standalone với IUTFW |
-| Round timeout | Kiểm private routing, SN epoch, peer roster và journal/receipt |
-| RSS khi chạy unittest gộp | Dùng `python -B tests/run_isolated.py`, kiểm SDK paths |
-| ARM64 OCI mismatch | Kiểm platform/digest trước khi khởi động |
+| `ModuleNotFoundError` hoặc không cài được TensorFlow | Kiểm tra Python 3.11 và dùng interpreter của `.venv`. Cài nhóm `cnn` như [Chạy nhanh](QUICKSTART.md) |
+| Đường dẫn kết quả đã tồn tại | Tạo tên phiên mới. Các bước liên tiếp phải dùng cùng tên phiên để tìm đúng dữ liệu |
+| TShark thiếu hoặc PCAP bị từ chối | Kiểm tra đường dẫn executable, SHA-256 và phiên bản nguồn. Xem [tiền xử lý](DATA_PREPROCESSING.md) |
+| Gán nhãn Edge lỗi | Đối chiếu đúng cặp PCAP/CSV. Kiểm trường đối chiếu nội dung, thời gian và các trường hợp bị cách ly trong manifest |
+| HDF5 hoặc kích thước tensor không khớp | Kiểm tra checksum, thứ tự đặc trưng, kiểu float32, kích thước `20 × 11 × 1` và cấu hình chuẩn hóa |
+| Không nạp được checkpoint | Kiểm đúng định dạng của lệnh đã lưu checkpoint. Xem [Suy luận](INFERENCE.md) |
+| Vòng Swarm bị timeout | Kiểm phiên SN, hai SL, controller, nhật ký và biên nhận. Xem [Tích hợp OpenSwarm](OPENSWARM_INTEGRATION.md) |
+| Vượt bộ nhớ khi chạy toàn bộ unittest | Tách module bằng `python -B tests/run_isolated.py` như [Huấn luyện và kiểm thử](TRAINING.md) |
 
-[Kiểm thử](TRAINING.md) · [Tích hợp](OPENSWARM_INTEGRATION.md)
+Khi báo lỗi, ghi lại lệnh, phiên bản Python, hệ điều hành, exit code và dòng lỗi đầu tiên. Giữ dữ liệu riêng, token và thông tin đăng nhập ngoài log chia sẻ.
