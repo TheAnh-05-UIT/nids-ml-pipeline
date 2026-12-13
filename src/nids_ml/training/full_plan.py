@@ -12,6 +12,7 @@ import sqlite3
 import struct
 
 from nids_ml.flows.mapped import new_output, readonly, read_manifest, require
+from nids_ml.data.catalog import FORMAT as MAPPED_FORMAT
 from nids_ml.labeling.contracts import canonical_bytes
 from nids_ml.pcap.decoder import file_sha256
 from nids_ml.storage.partitioned import PartitionReader, TemporalScenarioPartitionReader
@@ -59,6 +60,7 @@ def compile_plan(edge_catalog,mqtt_catalog,workspace,output,*,policy_path,policy
     # Existing catalog audits remain authoritative; missing/raw sources cannot be substituted.
     if progress:progress('full_plan_parent_audit_started',0)
     edge=PartitionReader(edge_catalog,workspace)
+    require(edge.manifest['format']==MAPPED_FORMAT,'FULL_PLAN_MAPPED_V1_PARENT_REQUIRED')
     if progress:progress('full_plan_edge_audit_complete',0)
     mqtt=TemporalScenarioPartitionReader(mqtt_catalog,workspace,policy_path=policy_path,policy_sha=policy_sha)
     if progress:progress('full_plan_mqtt_audit_complete',0)

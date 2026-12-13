@@ -82,6 +82,15 @@ class FullPlanTests(unittest.TestCase):
         with closing(bank.reader('train',round_id=1)) as a,closing(bank.reader('train',round_id=1+m['rounds_per_pass'])) as b:
             self.assertEqual(a.report()['reference_sha256'],b.report()['reference_sha256'])
 
+    def test_full_plan_rejects_pair_member_after_reader_dispatch(self):
+        from nids_ml.data.catalog import MEMBER_FORMAT
+        from types import SimpleNamespace
+        with patch('nids_ml.training.full_plan.PartitionReader',
+                   return_value=SimpleNamespace(manifest={'format':MEMBER_FORMAT})):
+            with self.assertRaisesRegex(ValueError,'FULL_PLAN_MAPPED_V1_PARENT_REQUIRED'):
+                self.compile()
+        self.assertFalse(self.output.exists())
+
     def test_reference_tamper_and_wrong_policy_fail_closed(self):
         m=self.compile();p=self.output/m['clients']['0']['filename']
         with p.open('ab') as f:f.write(b'x')

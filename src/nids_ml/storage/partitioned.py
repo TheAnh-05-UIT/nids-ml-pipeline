@@ -6,10 +6,12 @@ from contextlib import contextmanager,closing
 import hashlib
 from pathlib import Path
 
-from nids_ml.data.catalog import FORMAT,SPLITS,identity,audit,class_counts
+from nids_ml.data.catalog import (FORMAT,SPLITS,identity,audit,class_counts,MEMBER_FORMAT,MEMBER_STATUS,
+    PAIR_FORMAT,PAIR_STATUS,MODES,_fingerprint,partition_member_identity,audit_partition_member)
 from nids_ml.flows.mapped import read_manifest,readonly,require,PROVENANCE
 from nids_ml.pcap.decoder import regular_file,file_sha256,file_signature
 from nids_ml.storage.shards import FlowShardReader
+from nids_ml.storage import cloud_pilot
 
 
 class PartitionReader:
@@ -28,17 +30,29 @@ class PartitionReader:
         pass
 
     def source_reader(self,path):
+        if self.manifest['format']==cloud_pilot.MEMBER:
+            return cloud_pilot.CloudShardReader(path)
         return FlowShardReader(path)
 
     def __init__(self,directory,workspace=None,*,sources=None,scratch=None,budget=None,progress=None):
         self.directory=Path(directory).absolute();self.manifest=read_manifest(self.directory)
         self.workspace=Path(workspace or Path(__file__).resolve().parents[3]).resolve()
         m=self.manifest
-        require(m['format']==self.format and m['status']==self.completion_status
+        member=self.format==FORMAT and m['format']==MEMBER_FORMAT
+        cloud=self.format==FORMAT and m['format']==cloud_pilot.MEMBER
+        if cloud:
+            expected=(cloud_pilot.MEMBER,cloud_pilot.STATUS,cloud_pilot.member_identity)
+        elif member:
+            expected=(MEMBER_FORMAT,MEMBER_STATUS,partition_member_identity)
+        else:
+            expected=(self.format,self.completion_status,self.catalog_identity)
+        require(m['format']==expected[0] and m['status']==expected[1]
             and m['training_ready'] is True and m['label_provenance']==self.provenance
             and m['independent_ground_truth_verified'] is False,'READY_NIDS_CATALOG_REQUIRED')
         self.manifest_scope(m)
-        require(m['catalog_id']==self.catalog_identity(m) and m['index']['filename']=='catalog.sqlite','CATALOG_IDENTITY')
+        require(m['catalog_id']==expected[2](m) and m['index']['filename']=='catalog.sqlite','CATALOG_IDENTITY')
+        if member:
+            self.verify_pair_member_manifest(m)
         self.index=regular_file(self.directory/'catalog.sqlite');self.signature=file_signature(self.index)
         require(self.index.stat().st_size==m['index']['bytes']<=1536*1048576
                 and file_sha256(self.index)==m['index']['sha256'],'CATALOG_INDEX_SHA256')
@@ -53,14 +67,38 @@ class PartitionReader:
         require(set(self.overrides)<=set(self.inputs),'UNKNOWN_SOURCE_OVERRIDE')
         self.readers={}
         with readonly(self.index) as db:
-            self.catalog_audit(db)
+            if cloud:
+                cloud_pilot.verify_member(self.directory,m,db)
+            elif member:
+                actual=audit_partition_member(db,m['descriptor'],m['mode'],self.inputs)
+                require(actual==m['audit'] and actual['corpus']==m['descriptor']['corpus']
+                        and actual['lineage_sha256']==m['descriptor']['lineage_sha256']
+                        and actual['train_assignment_sha256']==m['descriptor']['assignments'][m['mode']],
+                        'DDOS_MEMBER_AUDIT_OR_FROZEN_CORPUS_MISMATCH')
+            else:
+                self.catalog_audit(db)
             require({s:class_counts(db,s) for s in SPLITS}==m['split_counts'],'CATALOG_GLOBAL_COUNTS')
             require({str(c):{s:class_counts(db,s,c) for s in SPLITS} for c in (0,1)}==m['client_counts'],
                     'CATALOG_CLIENT_COUNTS')
             require(db.execute('SELECT count(*) FROM samples WHERE eligible=1').fetchone()[0]
                     ==m['statistics']['retained_samples'],'CATALOG_RETAINED_COUNT')
 
+    def verify_pair_member_manifest(self,m):
+        root=read_manifest(self.directory.parent)
+        mode=m['mode'];descriptor=m['descriptor']
+        require(mode in MODES and self.directory.name==mode and not self.directory.is_symlink()
+                and root['format']==PAIR_FORMAT and root['status']==PAIR_STATUS
+                and root['pair_id']==m['pair_id']==_fingerprint(descriptor)
+                and root['descriptor']==descriptor and root['sources']==m['sources']
+                and m['seed']==descriptor['seed'] and set(root['members'])==set(MODES)
+                and set(descriptor['assignments'])==set(MODES),'DDOS_PAIR_ROOT_OR_MEMBER')
+        pin=root['members'][mode]
+        require(pin['catalog_id']==m['catalog_id'] and pin['index_sha256']==m['index']['sha256']
+                and pin['manifest_sha256']==file_sha256(regular_file(self.directory/'manifest.json'))
+                and pin['strata']==m['audit']['strata'],'DDOS_PAIR_MEMBER_PIN')
+
     def selection(self,split,client):
+        require(split!='test' or self.manifest['format']!=cloud_pilot.MEMBER,'CLOUD_TEST_NOT_EXPORTED')
         require(split in SPLITS and (client is None or type(client) is int and client in (0,1)),'SPLIT_OR_CLIENT')
         where='eligible=1 AND split=?';args=[split]
         if client is not None:
@@ -75,7 +113,9 @@ class PartitionReader:
     def dataset(self,dataset_id):
         if dataset_id not in self.readers:
             source=self.inputs[dataset_id]
-            path=Path(self.overrides.get(dataset_id,source['path_hint']))
+            hint=(self.directory.parent/source['path_hint'] if self.manifest['format']==cloud_pilot.MEMBER
+                  else source['path_hint'])
+            path=Path(self.overrides.get(dataset_id,hint))
             if not path.is_absolute():path=self.workspace/path
             require(path.is_dir(),'LOCAL_DATASET_MISSING:'+dataset_id)
             require(file_sha256(regular_file(path/'manifest.json'))==dataset_id,'LOCAL_DATASET_IDENTITY')

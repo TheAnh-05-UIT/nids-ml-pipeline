@@ -117,7 +117,11 @@ class StreamTrainer:
 
 
 def evaluate(trainer,reader,split,client=None,*,batch_size=64,predictions=None,threshold=.5):
-    total=BinaryMetrics(threshold);families={f:BinaryMetrics(threshold) for f in reader.manifest['family_coverage']}
+    names=reader.manifest.get('family_coverage')
+    if names is None and reader.manifest.get('format')=='nids-ddos-connection-catalog/1.0.0':
+        names=[row['family'] for row in reader.manifest['audit']['strata']]
+    require(names is not None and len(names)==len(set(names)),'EVALUATION_FAMILY_CONTRACT')
+    total=BinaryMetrics(threshold);families={f:BinaryMetrics(threshold) for f in names}
     writer=None
     if predictions is not None:
         writer=csv.writer(predictions);writer.writerow(('sample_id','y','probability','attack_type','group_id'))

@@ -5,6 +5,7 @@ from swop.controller import Controller, ControllerConfig
 from swop.controller_io import ControllerError, TransportError, ensure
 
 from .contract import CNNTemplate, context, unpack_message, validate_artifact
+from .readiness import CLIENT_INITIALIZATION_TIMEOUT
 
 
 def cnn_digest(raw, expected_context, template=None):
@@ -20,9 +21,53 @@ class CNNController(Controller):
     """
     maximum_rounds=2
     transfer_context=staticmethod(context)
-    def __init__(self, *args, template=None, **kwargs):
+    def __init__(self, *args, template=None, readiness=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.template = CNNTemplate() if template is None else template
+        self.readiness=readiness
+
+    def _wait_client_initialization(self):
+        infra=self.clock()+self.cfg.startup_timeout
+        while True:
+            try:
+                if super()._boundary(1,self.cfg.initial_sha256,infra):
+                    break
+            except TransportError:
+                pass
+            self._pause(infra)
+        ensure(self.initial_tensor_sha==self.readiness.initial,'READY_INITIAL_TENSOR')
+        deadline=self.clock()+CLIENT_INITIALIZATION_TIMEOUT
+        self.readiness.open(self.epoch,deadline)
+        while True:
+            # Continue checking the infrastructure during the long client audit.
+            self._health(deadline)
+            ensure(self._current(deadline) is None,'FRESH_SN_REQUIRED')
+            ensure(self._peers_live(deadline),'READY_PEER_LOST')
+            for peer in self.members:
+                session=self._session(peer,deadline)
+                ensure(session['round'] is None and session['committed']['version']==0,
+                       'READY_SL_CHANGED')
+            if self.readiness.complete():
+                self.readiness.seal()
+                return
+            self.sleep(min(2.,max(0.,deadline-self.clock())))
+            self.readiness.complete()  # Enforce the dedicated timeout before the next poll.
+
+    def run(self):
+        if self.readiness is not None:
+            try:
+                self._wait_client_initialization()
+            except ValueError as exc:
+                self.journal.event('CLIENT_INITIALIZATION_FAILED',code=str(exc))
+                raise
+        return super().run()
+
+    def _boundary(self,rid,base,deadline):
+        verified=super()._boundary(rid,base,deadline)
+        if rid==1 and self.readiness is not None:
+            ensure(self.readiness.sealed,'READY_PEERS_MISSING')
+            ensure(verified,'READY_PEER_LOST')
+        return verified
 
     def _session(self, peer, deadline):
         s = self._get(self.cfg.peers[peer], '/v1/ml/session', deadline)

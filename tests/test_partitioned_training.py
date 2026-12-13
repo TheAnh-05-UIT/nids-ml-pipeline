@@ -18,7 +18,8 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'src'),str(ROOT/'tests')]
 import test_flow_shards as fixtures
 from test_demo_pipeline import FixtureDecoder
-from nids_ml.data.catalog import build_catalog,identity,audit
+from nids_ml.data.catalog import (build_catalog,identity,audit,class_counts,build_ddos_partition_pair,
+    partition_member_identity,_assignments)
 from nids_ml.storage.partitioned import PartitionReader
 from nids_ml.training.batched import (BinaryMetrics,StreamTrainer,model_identity,save_checkpoint,
     restore_checkpoint,train_catalog)
@@ -28,6 +29,8 @@ from nids_ml.cli.large_training import main
 
 
 class PartitionTests(unittest.TestCase):
+    pair_families=('DDoS_HTTP','DDoS_TCP')
+
     def setUp(self):
         self.fx=fixtures.FlowShardTests();self.fx.setUp();self.work=self.fx.work
     def tearDown(self):self.fx.tearDown()
@@ -52,7 +55,153 @@ class PartitionTests(unittest.TestCase):
         m=json.loads((path/'manifest.json').read_text());m['index'].update(
             bytes=(path/'catalog.sqlite').stat().st_size,sha256=file_sha256(path/'catalog.sqlite'))
         m['catalog_id']=identity(m);(path/'manifest.json').write_text(json.dumps(m))
-    def alter_sample(self,dataset,row,*,copy_x=None,label=None,group=None):
+
+    def pair_parent(self,*,include_owners=True):
+        inputs=[]
+        for source,owner,groups in [('shared',None,12),('local0',0,3),('local1',1,3)]:
+            if owner is not None and not include_owners:
+                continue
+            caches=[]
+            for i,family in enumerate(('Normal',*self.pair_families)):
+                name=f'{source}-{family}'
+                mapping=self.fx.mapping(name,int(i>0),groups=groups,family=family)
+                path=str(self.work/'data/raw'/f'{name}.pcap')
+                shift=15000*(len(inputs)+1)+3000*i
+                FixtureDecoder.records_by_path[path]=[replace(record,fields=tuple(
+                    replace(field,show=str(int(field.show)+shift)) if field.name=='tcp.ack' else field
+                    for field in record.fields)) for record in FixtureDecoder.records_by_path[path]]
+                caches.append(self.fx.cache(mapping,name+'-cache')[0])
+            inputs.append((self.fx.export(caches,source+'-dataset')[0],owner))
+        parent,m=self.catalog(inputs)
+        # Freeze controlled family support in the synthetic parent for allocator tests.
+        with closing(sqlite3.connect(parent/'catalog.sqlite')) as db:
+            for dataset,owner,family in db.execute(
+                    'SELECT DISTINCT dataset,owner,family FROM samples').fetchall():
+                groups=db.execute('SELECT DISTINCT group_id FROM samples WHERE dataset=? AND family=? ORDER BY group_id',
+                                  (dataset,family)).fetchall()
+                for i,(group,) in enumerate(groups):
+                    split='train' if i<len(groups)-2 else ('validation' if i==len(groups)-2 else 'test')
+                    client=(owner if owner is not None else i%2) if split=='train' else None
+                    db.execute('UPDATE samples SET split=?,client=? WHERE group_id=?',(split,client,group))
+            db.commit()
+            m['split_counts']={s:class_counts(db,s) for s in ('train','validation','test')}
+            m['client_counts']={str(c):{s:class_counts(db,s,c) for s in m['split_counts']} for c in (0,1)}
+        (parent/'manifest.json').write_text(json.dumps(m),encoding='utf-8')
+        self.refresh_catalog(parent)
+        return parent
+
+    def pair(self,parent,name='pair',seed=42,families=None):
+        path=self.work/'artifacts/runs'/name
+        result=build_ddos_partition_pair(parent,self.work,path,attack_families=families or self.pair_families,seed=seed)
+        return path,result
+
+    def test_ddos_pair_cli_preserves_same_universe_ownership_and_determinism(self):
+        parent=self.pair_parent()
+        hashes={name:file_sha256(parent/name) for name in ('manifest.json','catalog.sqlite')}
+        path=self.work/'artifacts/runs'/'pair'
+        with redirect_stdout(io.StringIO()) as result:
+            self.assertEqual(main(['partition-pair','--catalog',str(parent),'--output',str(path),
+                '--families',*self.pair_families,'--workspace',str(self.work)]),0,result.getvalue())
+        root=json.loads(result.getvalue())
+        _,reverse=self.pair(parent,'reverse',families=self.pair_families[::-1])
+        _,changed=self.pair(parent,'changed',seed=43)
+        self.assertEqual(root['pair_id'],reverse['pair_id'])
+        self.assertEqual(root['descriptor']['assignments'],reverse['descriptor']['assignments'])
+        self.assertEqual(root['descriptor']['corpus'],changed['descriptor']['corpus'])
+        self.assertNotEqual(root['descriptor']['assignments'],changed['descriptor']['assignments'])
+        self.assertEqual({name:file_sha256(parent/name) for name in hashes},hashes)
+        sql='SELECT id,dataset,shard,row_no,sha,group_id,y,family,owner,split FROM samples ORDER BY id'
+        for mode,quota in [('iid',{'Normal':6,'DDoS_HTTP':6,'DDoS_TCP':6}),
+                           ('non-iid',{'Normal':6,'DDoS_HTTP':10,'DDoS_TCP':2})]:
+            member=path/mode
+            self.assertEqual(self.sql(member,sql),self.sql(parent,sql))
+            reader=PartitionReader(member,self.work)
+            observed=[b for c in (0,1) for b in reader.batches('train',c,batch_size=7)]
+            ids=[i for b in observed for i in b['sample_id']]
+            self.assertEqual(len(ids),len(set(ids)))
+            self.assertEqual(len(ids),sum(reader.counts('train').values()))
+            self.assertEqual(self.sql(member,"SELECT count(*) FROM samples WHERE split='train' "
+                                     "AND owner IS NOT NULL AND owner!=client"),[(0,)])
+            self.assertEqual({s['family']:s['clients'][0]['groups'] for s in reader.manifest['audit']['strata']},quota)
+            self.assertTrue(all(not any(v.values()) for v in reader.manifest['audit']['overlap'].values()))
+
+    def test_ddos_pair_infeasible_and_invalid_family_fail_closed(self):
+        parent=self.pair_parent(include_owners=False)
+        path=self.work/'artifacts/runs'/'rare'
+        with self.assertRaisesRegex(ValueError,'TWO_DISTINCT_DDOS_FAMILIES_REQUIRED'):
+            self.pair(parent,'invalid',families=('DDoS_HTTP','Backdoor'))
+        with self.assertRaisesRegex(ValueError,'DDOS_PARTITION_CONSTRAINT:iid:DDoS_UDP:MIN_GROUPS'):
+            self.pair(parent,'rare',families=('DDoS_HTTP','DDoS_UDP'))
+        self.assertTrue((path/'FAILED.json').is_file())
+        self.assertFalse((path/'manifest.json').exists())
+        with self.assertRaisesRegex(ValueError,'INDEPENDENT_REGULAR_FILE_REQUIRED'):
+            PartitionReader(path/'iid',self.work)
+
+    def test_ddos_pair_resealed_index_breaks_replay_or_frozen_membership(self):
+        parent=self.pair_parent(include_owners=False)
+        out,_=self.pair(parent)
+        member=out/'iid'
+        index=member/'catalog.sqlite'
+        root=out/'manifest.json'
+        original=root.read_bytes()
+        root.rename(out/'manifest.offline')
+        with self.assertRaises(ValueError):
+            PartitionReader(member,self.work)
+        root.write_bytes(original)
+        member_manifest=member/'manifest.json'
+        original_member=member_manifest.read_bytes()
+        original_index=index.read_bytes()
+        for mutation,error in (
+                ("UPDATE samples SET client=1-client WHERE split='train' AND family='Normal'",
+                 'DDOS_ASSIGNMENT_REPLAY_MISMATCH'),
+                ("UPDATE samples SET split=CASE split WHEN 'test' THEN 'validation' ELSE 'test' END "
+                 "WHERE family='Normal' AND split IN ('validation','test')",
+                 'DDOS_MEMBER_AUDIT_OR_FROZEN_CORPUS_MISMATCH'),
+                ("DELETE FROM samples WHERE id=(SELECT min(id) FROM samples WHERE split='test')",
+                 'DDOS_CAPTURE_LINEAGE_MISMATCH')):
+            with self.subTest(error=error):
+                index.write_bytes(original_index);member_manifest.write_bytes(original_member);root.write_bytes(original)
+                with closing(sqlite3.connect(index)) as db:
+                    db.execute(mutation);db.commit()
+                with self.assertRaisesRegex(ValueError,'CATALOG_INDEX_SHA256'):
+                    PartitionReader(member,self.work)
+                manifest=json.loads(original_member)
+                manifest['index'].update(sha256=file_sha256(index),bytes=index.stat().st_size)
+                manifest['catalog_id']=partition_member_identity(manifest)
+                member_manifest.write_text(json.dumps(manifest),encoding='utf-8')
+                seal=json.loads(original)
+                seal['members']['iid'].update(catalog_id=manifest['catalog_id'],
+                    index_sha256=manifest['index']['sha256'],manifest_sha256=file_sha256(member_manifest))
+                root.write_text(json.dumps(seal),encoding='utf-8')
+                with self.assertRaisesRegex(ValueError,error):
+                    PartitionReader(member,self.work)
+
+    def test_ddos_pair_owner_quota_and_large_group_cannot_be_relaxed(self):
+        for owner,weight,error in [(0,1,'OWNER_QUOTA'),(None,60,'SAMPLE_SHARE')]:
+            with self.subTest(error=error),closing(sqlite3.connect(':memory:')) as db:
+                db.execute('CREATE TABLE samples(group_id TEXT,owner INTEGER,client INTEGER,split TEXT,family TEXT)')
+                for g in range(10):
+                    db.executemany('INSERT INTO samples VALUES(?,?,NULL,?,?)',
+                        [(str(g),owner if g<6 else None,'train','Normal')]*(weight if g==0 else 1))
+                with self.assertRaisesRegex(ValueError,'DDOS_PARTITION_CONSTRAINT:iid:Normal:'+error):
+                    list(_assignments(db,self.pair_families,'iid',42))
+
+    def test_ddos_pair_incomplete_publication_with_first_member_is_rejected(self):
+        from nids_ml.data.catalog import _new_json
+        parent=self.pair_parent(include_owners=False)
+        def publish(path,value):
+            if path.parent.name=='non-iid' and path.name=='manifest.json':
+                raise OSError('fixture interrupted second member publish')
+            _new_json(path,value)
+        with patch('nids_ml.data.catalog._new_json',side_effect=publish):
+            with self.assertRaisesRegex(OSError,'interrupted second member'):
+                self.pair(parent)
+        path=self.work/'artifacts/runs/pair'
+        self.assertTrue((path/'iid/manifest.json').is_file())
+        self.assertFalse((path/'manifest.json').exists())
+        with self.assertRaisesRegex(ValueError,'FAILED_ARTIFACT'):
+            PartitionReader(path/'iid',self.work)
+    def alter_sample(self,dataset,row,*,copy_x=None,label=None,group=None,family=None):
         import h5py
         with h5py.File(dataset/'flows-00000.h5','r+') as h:
             meta=json.loads(h['metadata'][row].tobytes())
@@ -61,6 +210,9 @@ class PartitionTests(unittest.TestCase):
                 h['y'][row]=label;meta['y']=label
                 meta['attack_type']='Normal' if label==0 else 'Backdoor';meta['attack_types']=[meta['attack_type']]
                 h['attack_type'][row]=meta['attack_type'].encode()
+            if family is not None:
+                meta['attack_type']=family;meta['attack_types']=[family]
+                h['attack_type'][row]=family.encode()
             if group is not None:
                 meta['core']['flow_tuple']=group
                 gid=hashlib.sha256((meta['core']['capture']['capture_sha256']+
@@ -70,7 +222,7 @@ class PartitionTests(unittest.TestCase):
             meta['tensor_sha256']=sha;h['tensor_sha256'][row]=sha.encode()
             h['metadata'][row]=json.dumps(meta,sort_keys=True,separators=(',',':')).encode()
         self.fx.refresh_shard(dataset)
-        if label is not None:
+        if label is not None or family is not None:
             with h5py.File(dataset/'flows-00000.h5','r') as h:
                 counts=Counter(str(int(y)) for y in h['y'][:]);families=Counter(f.decode() for f in h['attack_type'][:])
             m=json.loads((dataset/'manifest.json').read_text());m['label_counts']=dict(counts);m['attack_type_counts']=dict(families)
@@ -128,6 +280,59 @@ class PartitionTests(unittest.TestCase):
         second,n=self.catalog([(dataset,None)],'mixed')
         self.assertEqual(n['statistics']['excluded_mixed_label_groups'],1)
         self.assertGreaterEqual(n['statistics']['excluded_samples'],3)
+
+    def test_p2d3_dedup_preserves_same_sha_mixed_family_witness(self):
+        import h5py
+        dataset=self.dataset()
+        with h5py.File(dataset/'flows-00000.h5','r') as h:
+            groups={}
+            for i in range(len(h['y'])):
+                if h['y'][i]==1:
+                    groups.setdefault(h['group_id'][i].decode(),[]).append(i)
+            group,indices=next(iter(groups.items()))
+            tensor=h['X'][indices[0]]
+        self.alter_sample(dataset,indices[1],copy_x=tensor,family='DDoS_TCP')
+        old,_=self.catalog([(dataset,None)],'legacy-family-witness')
+        with closing(sqlite3.connect(old/'catalog.sqlite')) as db:
+            self.assertEqual(db.execute('SELECT count(DISTINCT family) FROM samples WHERE group_id=?',(group,)).fetchone(),(1,))
+        out=self.work/'artifacts/runs/pure-catalog'
+        manifest=build_catalog([(dataset,None)],self.work,out,pilot_dedup=True)
+        with closing(sqlite3.connect(out/'catalog.sqlite')) as db:
+            witness=db.execute('SELECT family,disposition,count(*) FROM dedup_ledger WHERE group_id=? '
+                               'GROUP BY family,disposition ORDER BY family',(group,)).fetchall()
+            self.assertEqual(witness,[('DDoS_HTTP','MIXED_FAMILY_GROUP',2),('DDoS_TCP','MIXED_FAMILY_GROUP',1)])
+            self.assertEqual(db.execute('SELECT count(*) FROM samples WHERE group_id=?',(group,)).fetchone(),(0,))
+        self.assertEqual(manifest['deduplication']['dispositions']['MIXED_FAMILY_GROUP'],3)
+
+    def test_p2d3_capped_pair_preserves_frozen_folds_and_exact_assignment(self):
+        parent=self.pair_parent(include_owners=False)
+        manifest=json.loads((parent/'manifest.json').read_text())
+        with closing(sqlite3.connect(parent/'catalog.sqlite')) as db:
+            db.execute("DELETE FROM samples WHERE split='train' AND id NOT IN "
+                       "(SELECT min(id) FROM samples WHERE split='train' GROUP BY group_id)")
+            db.commit()
+            manifest['split_counts']={s:class_counts(db,s) for s in ('train','validation','test')}
+            manifest['client_counts']={str(c):{s:class_counts(db,s,c) for s in manifest['split_counts']} for c in (0,1)}
+            manifest['statistics']['retained_samples']=db.execute('SELECT count(*) FROM samples').fetchone()[0]
+        (parent/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
+        self.refresh_catalog(parent)
+        out=self.work/'artifacts/runs/capped'
+        result=build_ddos_partition_pair(parent,self.work,out,attack_families=self.pair_families,train_samples_per_family=10)
+        replay=build_ddos_partition_pair(parent,self.work,self.work/'artifacts/runs/capped-replay',
+                                         attack_families=self.pair_families[::-1],train_samples_per_family=10)
+        self.assertEqual(result['pair_id'],replay['pair_id'])
+        for mode,target in [('iid',(5,5,5)),('non-iid',(5,8,2))]:
+            reader=PartitionReader(out/mode,self.work)
+            actual=tuple(s['clients'][0]['samples'] for s in reader.manifest['audit']['strata'])
+            self.assertEqual(actual,target)
+            self.assertEqual(sum(reader.counts('train',0).values()),15)
+            self.assertEqual(self.sql(out/mode,"SELECT id,sha,group_id,split FROM samples WHERE split!='train' ORDER BY id"),
+                             self.sql(parent,"SELECT id,sha,group_id,split FROM samples WHERE split!='train' ORDER BY id"))
+        self.assertEqual(self.sql(out/'iid',"SELECT id FROM samples WHERE split='train' ORDER BY id"),
+                         self.sql(out/'non-iid',"SELECT id FROM samples WHERE split='train' ORDER BY id"))
+        with self.assertRaisesRegex(ValueError,'PILOT_COHORT_INFEASIBLE'):
+            build_ddos_partition_pair(parent,self.work,self.work/'artifacts/runs/capped-insufficient',
+                                      attack_families=self.pair_families,train_samples_per_family=20)
 
     def test_insufficient_groups_does_not_fallback_to_row_split(self):
         import h5py

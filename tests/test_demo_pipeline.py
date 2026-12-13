@@ -34,7 +34,7 @@ class FixtureDecoder:
     def report(self):return dict(status='SYNTHETIC_FIXTURE',source_complete=self.stats['source_complete'])
 
 
-def mapping_fixture(work,case,label,*,unknown_tail=False,duplicate=False,poison=False):
+def mapping_fixture(work,case,label,*,unknown_tail=False,duplicate=False,poison=False,groups=8,family=None):
     raw=work/'data/raw';raw.mkdir(parents=True,exist_ok=True)
     source=raw/(case+'.pcap');source.write_bytes(('SYNTHETIC ONLY '+case).encode())
     csv=raw/(case+'.csv');csv.write_text('SYNTHETIC FIXTURE; NOT DATASET\n',encoding='utf-8')
@@ -43,8 +43,9 @@ def mapping_fixture(work,case,label,*,unknown_tail=False,duplicate=False,poison=
     db.execute('CREATE TABLE c(ord INTEGER PRIMARY KEY,alabel TEXT,atype TEXT)')
     db.execute('CREATE TABLE witnessed(pord INTEGER PRIMARY KEY,status TEXT,cord INTEGER)')
     records=[]
+    family=family or ('Normal' if label==0 else 'DDoS_HTTP')
     for window in (2,0,1):
-        for group in range(8):
+        for group in range(groups):
             count=22 if unknown_tail and window==2 and group==0 else 2
             for packet in range(count):
                 ordinal=len(records)+1;ns=(1+11*window)*10**9+group*10000000+packet*100000
@@ -61,11 +62,11 @@ def mapping_fixture(work,case,label,*,unknown_tail=False,duplicate=False,poison=
                 records.append(value)
                 unknown=unknown_tail and group==0 and window==2 and packet==21
                 db.execute('INSERT INTO p VALUES(?,?)',(ordinal,ns))
-                db.execute('INSERT INTO c VALUES(?,?,?)',(ordinal,str(label),'Normal' if label==0 else 'DDoS_HTTP'))
+                db.execute('INSERT INTO c VALUES(?,?,?)',(ordinal,str(label),family))
                 db.execute('INSERT INTO witnessed VALUES(?,?,?)',(ordinal,'UNMATCHED' if unknown else 'UNIQUE_CONTENT_AND_TIME_CANDIDATE',ordinal))
     db.commit();db.close();FixtureDecoder.records_by_path[str(source)]=records
     csv.write_text('Attack_label,Attack_type\n'+
-        ''.join(f'{label},'+('Normal' if label==0 else 'DDoS_HTTP')+'\n' for _ in records),encoding='utf-8')
+        ''.join(f'{label},{family}\n' for _ in records),encoding='utf-8')
     report=dict(status='COMPLETE_FULL_PAIR_AUDIT',PCAP=dict(records=len(records)),CSV=dict(rows=len(records)),
         sources={name:dict(path=str(path.relative_to(work)),size_bytes=path.stat().st_size,sha256=file_sha256(path))
                  for name,path in [('pcap',source),('csv',csv)]},
@@ -129,6 +130,11 @@ class DemoPipelineTests(unittest.TestCase):
         self.assertTrue(all(m['retained_processing_indices']==sorted(m['retained_processing_indices']) for m in metadata))
         for group in {m['group'] for m in metadata}:
             self.assertEqual(len({int(splits[i]) for i,m in enumerate(metadata) if m['group']==group}),1)
+        group_clients={}
+        for i,m in enumerate(metadata):
+            if splits[i]==0:
+                group_clients.setdefault(m['group'],set()).add(int(clients[i]))
+        self.assertEqual({group:sorted(cs) for group,cs in group_clients.items() if len(cs)>1},{})
 
     def test_unknown_overflow_packet_excludes_entire_flow_not_only_retained_twenty(self):
         output,report=self.prepare(unknown_tail=True)
@@ -179,6 +185,37 @@ class DemoPipelineTests(unittest.TestCase):
             handle['client'][indices[-1]]=0 if (int(splits[0])+1)%3==0 else -1
         self.refresh_hash(output)
         with self.assertRaisesRegex(ValueError,'CONNECTION_GROUP_LEAKAGE'):read_dataset(output)
+
+    def test_rehashed_client_overlap_rejected_in_v11_and_legacy_remains_readable(self):
+        import h5py
+        from nids_ml.data.demo import FORMAT,LEGACY_FORMAT
+        output,_=self.prepare()
+        manifest,_,_,splits,clients,metadata=read_dataset(output)
+        self.assertEqual(manifest['format'],FORMAT)
+        i=next(i for i,m in enumerate(metadata) if splits[i]==0 and
+               sum(n['group']==m['group'] for n in metadata)>1)
+        with h5py.File(output/'dataset.h5','r+') as h:
+            h['client'][i]=1-int(clients[i])
+        self.refresh_hash(output)
+        with self.assertRaisesRegex(ValueError,'CONNECTION_CLIENT_LEAKAGE'):
+            read_dataset(output)
+        with h5py.File(output/'dataset.h5','r+') as h:
+            h.attrs['format']=LEGACY_FORMAT
+        manifest['format']=LEGACY_FORMAT
+        for field in ('client_policy','train_client_groups'):
+            del manifest[field]
+        (output/'manifest.json').write_text(json.dumps(manifest),encoding='utf-8')
+        self.refresh_hash(output)
+        self.assertEqual(read_dataset(output)[0]['format'],LEGACY_FORMAT)
+
+    def test_requires_two_training_groups_per_class_even_with_multiple_windows(self):
+        output=self.work/'artifacts/runs/rare'
+        normal=mapping_fixture(self.work,'small-normal',0,groups=3)
+        attack=mapping_fixture(self.work,'small-attack',1,groups=3)
+        with self.assertRaisesRegex(ValueError,'TWO_TRAIN_GROUPS_PER_CLASS_REQUIRED'):
+            build_dataset(normal,attack,self.work,output,tshark='SYNTHETIC',tshark_sha256='0'*64)
+        self.assertTrue((output/'FAILED.json').exists())
+        self.assertFalse((output/'manifest.json').exists())
 
     def test_metrics_known_arithmetic_and_invalid_input(self):
         result=metrics([0,0,1,1],[0.1,0.7,0.9,0.2])

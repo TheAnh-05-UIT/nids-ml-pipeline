@@ -15,6 +15,9 @@ def main(argv=None):
     prepare.add_argument('--dataset',nargs='+',default=[],help='Shared sources available on both clients')
     prepare.add_argument('--local-0',nargs='+',default=[]);prepare.add_argument('--local-1',nargs='+',default=[])
     prepare.add_argument('--seed',type=int,default=42);prepare.add_argument('--output',required=True)
+    pair=commands.add_parser('partition-pair',help='Build a paired IID and Non-IID mapped catalog')
+    pair.add_argument('--catalog',required=True);pair.add_argument('--families',nargs=2,required=True)
+    pair.add_argument('--seed',type=int,default=42);pair.add_argument('--output',required=True)
     inspect=commands.add_parser('inspect');inspect.add_argument('--catalog',required=True)
     scenario_catalog=commands.add_parser('scenario-catalog',help='Official test retained, validation only from train; all approved scenario sources required')
     scenario_catalog.add_argument('--dataset',nargs='+',required=True)
@@ -54,7 +57,7 @@ def main(argv=None):
         command.add_argument('--client',type=int,choices=(0,1))
         command.add_argument('--batch-size',type=int,default=64)
         command.add_argument('--source',action='append',default=[],help='Portable override: DATASET_SHA256=LOCAL_DIRECTORY')
-    for command in (prepare,inspect,training,scenario_catalog,scenario_inspect,temporal_catalog,temporal_inspect,*calibration_commands):
+    for command in (prepare,pair,inspect,training,scenario_catalog,scenario_inspect,temporal_catalog,temporal_inspect,*calibration_commands):
         command.add_argument('--workspace',default=str(Path(__file__).resolve().parents[3]))
     args=parser.parse_args(argv)
     progress_stream=None
@@ -64,7 +67,11 @@ def main(argv=None):
             key,separator,path=value.partition('=')
             if not separator or not path or key in sources:raise ValueError('INVALID_OR_DUPLICATE_SOURCE_OVERRIDE')
             sources[key]=path
-        if args.command=='scenario-temporal-catalog':
+        if args.command=='partition-pair':
+            from nids_ml.data.catalog import build_ddos_partition_pair
+            result=build_ddos_partition_pair(args.catalog,args.workspace,args.output,
+                                             attack_families=args.families,seed=args.seed)
+        elif args.command=='scenario-temporal-catalog':
             from nids_ml.data.temporal_catalog import build_temporal_catalog
             result=build_temporal_catalog(args.dataset,args.workspace,args.output,
                 policy_path=args.policy,policy_sha=args.policy_sha256,seed=args.seed,gap_seconds=args.gap_seconds,

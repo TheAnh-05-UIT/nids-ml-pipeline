@@ -81,7 +81,7 @@ def readonly(path):
 
 
 @contextmanager
-def mapping_input(directory,workspace):
+def mapping_input(directory,workspace,*,raw_root=None):
     directory=Path(directory).absolute()
     path=regular_file(directory/'coverage.json')
     require(path.stat().st_size<=1048576,'MAPPING_REPORT_BYTE_CAP')
@@ -96,7 +96,7 @@ def mapping_input(directory,workspace):
     require(type(report['PCAP']['records']) is int and 1<=report['PCAP']['records']<=3500000,
             'FLOW_SOURCE_RECORD_CAP')
     require(type(report['CSV']['rows']) is int and 1<=report['CSV']['rows']<=3500000,'CSV_RECORD_CAP')
-    sources={kind:verified_source(identity,workspace) for kind,identity in report['sources'].items()}
+    sources={kind:verified_source(identity,workspace,raw_root=raw_root) for kind,identity in report['sources'].items()}
     require(set(sources)=={'pcap','csv'},'SOURCE_PAIR_REQUIRED')
     index=regular_file(directory/'alignment.sqlite'); signature=file_signature(index)
     require(file_sha256(index)==report['index_sha256'],'MAPPING_INDEX_SHA256')
@@ -120,12 +120,12 @@ def mapping_input(directory,workspace):
                 require(count==report['CSV']['rows'] and next(labels,None) is None,'CSV_LABEL_EOF_COUNT')
         finally:
             csv.field_size_limit(old)
-        yield db,report
+        yield db,report,sources['pcap'][0]
     require(file_signature(index)==signature and file_sha256(index)==report['index_sha256'],
             'MAPPING_CHANGED_DURING_EXTRACTION')
     for kind,(source,signature) in sources.items():
-        require(file_signature(source)==signature and file_sha256(source)==report['sources'][kind]['sha256']
-                and file_signature(source)==signature,'RAW_SOURCE_CHANGED_DURING_EXTRACTION')
+        require(verified_source(report['sources'][kind],workspace,raw_root=raw_root)==(source,signature),
+                'RAW_SOURCE_CHANGED_DURING_EXTRACTION')
 
 
 def protocol_scope(record):
@@ -140,7 +140,23 @@ def protocol_scope(record):
         return 'UNCERTAIN'
 
 
-def prepare_cache(mapping,workspace,output,*,tshark,tshark_sha256,progress=None,decoder_profile='standard'):
+def packet_disposition(record):
+    if record.quarantine_reason is not None:
+        return 'QUARANTINE',record.quarantine_reason
+    if '_ws.malformed' in record.all_protocols:
+        return 'QUARANTINE','MALFORMED_PACKET'
+    try:
+        if record.number('frame.len')!=record.number('frame.cap_len'):
+            return 'QUARANTINE','TRUNCATED_CAPTURE'
+    except DecoderError:
+        return 'QUARANTINE','UNAVAILABLE_FRAME_LENGTH'
+    scope=protocol_scope(record)
+    if scope=='UNCERTAIN':
+        return 'QUARANTINE','UNCERTAIN_IP_SCOPE'
+    return scope,None
+
+
+def prepare_cache(mapping,workspace,output,*,tshark,tshark_sha256,progress=None,decoder_profile='standard',raw_root=None):
     require(type(decoder_profile) is str and decoder_profile in ('standard','large-memory'),
             'UNAPPROVED_FLOW_DECODER_PROFILE')
     if decoder_profile=='large-memory':require_large_memory_start()
@@ -148,11 +164,13 @@ def prepare_cache(mapping,workspace,output,*,tshark,tshark_sha256,progress=None,
     workspace=Path(workspace).resolve()
     tool=regular_file(tshark)
     require(file_sha256(tool)==tshark_sha256,'TSHARK_IDENTITY_MISMATCH')
+    require(raw_root is None or not Path(output).resolve().is_relative_to(Path(raw_root).resolve()),
+            'OUTPUT_INSIDE_RAW_ROOT')
     output,budget=new_output(output,workspace)
     db=None; decoder=None; previous=None
     try:
-        with mapping_input(mapping,workspace) as (mapped,report):
-            pcap=report['sources']['pcap']; source=workspace/pcap['path']
+        with mapping_input(mapping,workspace,raw_root=raw_root) as (mapped,report,source):
+            pcap=report['sources']['pcap']
             # Use a digest-derived capture ID, independent of untrusted filename spelling.
             # ID theo checksum; filename không tham gia suy nhãn hoặc feature.
             case_id='capture-'+pcap['sha256'][:16]
@@ -169,7 +187,7 @@ def prepare_cache(mapping,workspace,output,*,tshark,tshark_sha256,progress=None,
             previous=db.execute('PRAGMA temp_store_directory').fetchone()
             db.execute('PRAGMA temp_store_directory='+quoted)
             db.set_progress_handler(budget.sqlite_progress,20000)
-            stats=Counter()
+            stats=Counter();quarantine_reasons=Counter()
             cursor=iter(mapped.execute('SELECT p.ord,p.ts,w.status,w.cord,c.alabel,c.atype,p.kh FROM p '
                 'LEFT JOIN witnessed w ON w.pord=p.ord LEFT JOIN c ON c.ord=w.cord ORDER BY p.ord'))
             decoder=decoder_type(source,expected_records=report['PCAP']['records'],
@@ -183,15 +201,17 @@ def prepare_cache(mapping,workspace,output,*,tshark,tshark_sha256,progress=None,
                     require(row[2]!='UNIQUE_CONTENT_AND_TIME_CANDIDATE' or
                             type(row[3]) is int and 1<=row[3]<=report['CSV']['rows'],'INVALID_CSV_RECEIPT')
                     flow=direction=values=sha=icmp=tokens=target=family=None; poison=0
-                    scope=protocol_scope(record)
-                    if scope=='OUTSIDE':
+                    disposition,reason=packet_disposition(record)
+                    if disposition=='QUARANTINE':
+                        poison=1;stats['quarantined_packets']+=1;quarantine_reasons[reason]+=1
+                    elif disposition=='OUTSIDE':
                         stats['outside_ipv4_tcp_udp_icmp']+=1
                     else:
                         try:
-                            require(scope=='SUPPORTED','UNCERTAIN_IP_SCOPE')
                             feature,_=map_record(record,context,return_feature=True)
                         except (ValueError,TypeError,KeyError):
                             poison=1; stats['quarantined_packets']+=1
+                            quarantine_reasons['INVALID_FLOW_FEATURES']+=1
                         else:
                             if row[2]=='UNIQUE_CONTENT_AND_TIME_CANDIDATE':
                                 require(isinstance(row[6],bytes) and
@@ -231,6 +251,7 @@ def prepare_cache(mapping,workspace,output,*,tshark,tshark_sha256,progress=None,
                 source=report['sources'],mapping_index_sha256=report['index_sha256'],
                 label_provenance=PROVENANCE,independent_ground_truth_verified=False,
                 configuration=configuration(input_kind='decoded_pcap'),counts=dict(stats),windows=window+1,
+                quarantine_reasons=dict(quarantine_reasons),
                 ordering='SOURCE_CONTIGUOUS_DECODE_THEN_STABLE_TIMESTAMP_ORDINAL_VIEW',
                 processing_digest=digest.hexdigest(),decoder=decoder.report(),decoder_profile=decoder_profile,
                 resources=dict(peak_scratch_bytes=budget.peak_scratch,peak_python_rss_bytes=budget.peak_python_rss),

@@ -105,7 +105,10 @@ def worker(repo,output,passes):
 def main(argv=None):
     p=argparse.ArgumentParser(description='Prepare compact references on RPi RAM; no HDF5 copy, services or training.')
     p.add_argument('command',choices=('preflight','run','_worker'))
-    p.add_argument('--repo',type=Path,default=Path('/home/ubuntu/nids-ml-pipeline'))
+    checkout=Path(__file__).resolve().parents[4]
+    default_repo=checkout if (checkout/'scripts/prepare_full_plan.py').is_file() else Path.cwd()
+    p.add_argument('--repo',type=Path,default=default_repo,
+                   help='NIDS checkout root (defaults to the source checkout or current directory)')
     p.add_argument('--expected-commit');p.add_argument('--passes',type=int,default=1,choices=range(1,11))
     p.add_argument('--output',type=Path);p.add_argument('--execute-approved',action='store_true')
     a=p.parse_args(argv);repo=a.repo.resolve()

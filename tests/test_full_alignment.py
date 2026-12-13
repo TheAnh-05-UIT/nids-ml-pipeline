@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 from pathlib import Path
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -150,6 +151,46 @@ class IndexTests(unittest.TestCase):
 
 
 class GuardsTests(unittest.TestCase):
+    def test_p2b_external_root_keeps_logical_path_and_fails_closed(self):
+        with tempfile.TemporaryDirectory(dir=ROOT/'artifacts/runs') as tmp:
+            parent=Path(tmp)
+            workspace=parent/'workspace';workspace.mkdir()
+            raw=parent/'external';raw.mkdir()
+            path=raw/'a.csv';path.write_bytes(b'a,b\n1,2\n')
+            identity=dict(path='data/raw/a.csv',sha256=hashlib.sha256(path.read_bytes()).hexdigest(),size_bytes=8)
+            try:
+                verified=verified_source(identity,workspace,raw_root=raw)
+            except TypeError as error:
+                self.fail(f'explicit raw-root binding unavailable: {error}')
+            self.assertEqual(verified[0],path)
+            self.assertEqual(identity['path'],'data/raw/a.csv')
+            for update,reason in (
+                    ({'path':path.as_posix()},'SOURCE_RELATIVE_PATH'),
+                    ({'path':'data/raw/../external/a.csv'},'SOURCE_RELATIVE_PATH'),
+                    ({'path':'data/raw/a.csv:stream'},'SOURCE_RELATIVE_PATH'),
+                    ({'path':'raw/a.csv'},'SOURCE_OUTSIDE_RAW'),
+                    ({'sha256':'0'*64},'SOURCE_IDENTITY_MISMATCH'),
+                    ({'size_bytes':9},'SOURCE_IDENTITY_MISMATCH')):
+                with self.subTest(update=update),self.assertRaisesRegex(AlignmentError,reason):
+                    verified_source({**identity,**update},workspace,raw_root=raw)
+            with self.assertRaisesRegex(AlignmentError,'RAW_ROOT'):
+                verified_source(identity,workspace,raw_root=Path('external'))
+            wrong=parent/'wrong';wrong.mkdir()
+            with self.assertRaisesRegex(ValueError,'INDEPENDENT_REGULAR_FILE_REQUIRED'):
+                verified_source(identity,workspace,raw_root=wrong)
+            original_lstat=Path.lstat
+            def lstat_with_reparse(path,**kwargs):
+                if path==raw:
+                    return SimpleNamespace(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                           st_mode=original_lstat(path,**kwargs).st_mode)
+                return original_lstat(path,**kwargs)
+            with patch.object(Path,'lstat',lstat_with_reparse):
+                with self.assertRaisesRegex(AlignmentError,'RAW_SOURCE_REPARSE_POINT'):
+                    verified_source(identity,workspace,raw_root=raw)
+            directory=raw/'dir.csv';directory.mkdir()
+            with self.assertRaisesRegex(ValueError,'INDEPENDENT_REGULAR_FILE_REQUIRED'):
+                verified_source(dict(identity,path='data/raw/dir.csv'),workspace,raw_root=raw)
+
     def test_resource_profile_cannot_silently_expand(self):
         self.assertIsInstance(FullAuditLimits().validate(),FullAuditLimits)
         for key in FullAuditLimits.__dataclass_fields__:

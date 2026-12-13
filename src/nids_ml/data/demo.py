@@ -20,7 +20,9 @@ from nids_ml.flows.features import ExtractionError
 from nids_ml.pcap.whole import WholeCaptureDecoder
 from nids_ml.eda.csv_eda import BoundedLines
 
-FORMAT='nids-mapped-demo-hdf5/1.0.0'
+LEGACY_FORMAT='nids-mapped-demo-hdf5/1.0.0'
+FORMAT='nids-mapped-demo-hdf5/1.1.0'
+CLIENT_POLICY='PRESERVE_TRAIN_GROUPS; BALANCE_WINDOWS_PER_LABEL'
 PROVENANCE='DATASET_PROVIDED_MAPPED'
 VECTOR=struct.Struct('<10Q')
 MAX_SAMPLES=4000
@@ -129,6 +131,35 @@ def split_groups(rows,seed=42):
         for number,group in enumerate(groups):result[group]=0 if number<train else 1 if number<train+hold else 2
     require(len(result)==len({row['group'] for row in rows}),'GROUP_LABEL_CONFLICT')
     return result
+
+
+def train_client_summary(rows):
+    clients={};counts=Counter();groups=Counter()
+    for group,y,client in rows:
+        require(clients.setdefault(group,(y,client))==(y,client),'CONNECTION_CLIENT_LEAKAGE')
+        counts[client,y]+=1
+    for y,client in clients.values():
+        groups[client,y]+=1
+    require(all(counts[c,y]>0 for c in (0,1) for y in (0,1)),'BOTH_CLIENTS_NEED_BOTH_CLASSES')
+    return tuple({str(c):{str(y):tally[c,y] for y in (0,1)} for c in (0,1)} for tally in (counts,groups))
+
+
+def assign_train_clients(rows,seed):
+    members={}
+    for row in rows:
+        row['client']=-1
+        if row['split']==0:
+            members.setdefault(row['group'],[]).append(row)
+    require(all(sum(group[0]['y']==y for group in members.values())>=2 for y in (0,1)),
+            'TWO_TRAIN_GROUPS_PER_CLASS_REQUIRED')
+    assigned=Counter()
+    for key,group in sorted(members.items(),key=lambda item:(
+            -len(item[1]),hashlib.sha256(f'{seed}:{item[0]}'.encode()).digest(),item[0])):
+        y=group[0]['y']
+        client=min((0,1),key=lambda c:(assigned[c,y],c))
+        assigned[client,y]+=len(group)
+        for row in group:
+            row['client']=client
 
 
 def build_dataset(normal_mapping,attack_mapping,workspace,output,*,tshark,tshark_sha256,max_per_class=1000,seed=42,progress=None):
@@ -265,12 +296,9 @@ def build_dataset(normal_mapping,attack_mapping,workspace,output,*,tshark,tshark
         counts=Counter((row['split'],row['y']) for row in ordered)
         for split in (0,1,2):
             for label in (0,1):require(counts[split,label]>0,'BOTH_CLASSES_REQUIRED_IN_EACH_SPLIT')
-        client_counter=Counter()
-        for row in ordered:
-            row['client']=-1
-            if row['split']==0:
-                row['client']=client_counter[row['y']]%2;client_counter[row['y']]+=1
-        require(all(client_counter[label]>=2 for label in (0,1)),'BOTH_CLIENTS_NEED_BOTH_CLASSES')
+        assign_train_clients(ordered,seed)
+        train_clients,train_client_groups=train_client_summary([
+            (row['group'],row['y'],row['client']) for row in ordered if row['split']==0])
         import numpy as np
         import h5py
         hdf=output/'dataset.h5'
@@ -291,12 +319,12 @@ def build_dataset(normal_mapping,attack_mapping,workspace,output,*,tshark,tshark
             sources=sources,seed=seed,shape=[len(ordered),20,11,1],samples=len(ordered),statistics=dict(stats),
             splits={name:{str(label):counts[index,label] for label in (0,1)} for index,name in enumerate(('train','validation','test'))},
             groups={name:len({row['group'] for row in ordered if row['split']==index}) for index,name in enumerate(('train','validation','test'))},
-            train_clients={str(client):{str(label):sum(row['split']==0 and row['client']==client and row['y']==label for row in ordered)
-                                       for label in (0,1)} for client in (0,1)},
+            train_clients=train_clients,train_client_groups=train_client_groups,client_policy=CLIENT_POLICY,
             hdf5=dict(filename='dataset.h5',bytes=hdf.stat().st_size,sha256=file_sha256(hdf)),
             split_policy='STRATIFIED_CONNECTION_HOLDOUT; cross-connection exact-X duplicates excluded before split',
             limitation='Two captures only; temporal overlap possible across held-out connections; no unseen-attack/capture claim',
             training=False)
+        _read_dataset(output,result)
         _new_json(output/'manifest.json',result);return result
     except Exception as error:
         _new_json(output/'FAILED.json',dict(status='FAILED_RETAINED',error=str(error),automatic_cleanup=False,
@@ -305,17 +333,22 @@ def build_dataset(normal_mapping,attack_mapping,workspace,output,*,tshark,tshark
 
 
 def read_dataset(directory):
-    import numpy as np
-    import h5py
     directory=Path(directory).absolute();require(not (directory/'FAILED.json').exists(),'FAILED_DATASET')
     manifest=strict_json(regular_file(directory/'manifest.json').read_bytes())
-    require(manifest['format']==FORMAT and manifest['status']=='COMPLETE_MAPPED_DEMO_DATASET','DEMO_DATASET_FORMAT')
+    return _read_dataset(directory,manifest)
+
+
+def _read_dataset(directory,manifest):
+    import numpy as np
+    import h5py
+    require(manifest['format'] in (FORMAT,LEGACY_FORMAT) and manifest['status']=='COMPLETE_MAPPED_DEMO_DATASET',
+            'DEMO_DATASET_FORMAT')
     path=regular_file(directory/'dataset.h5');identity=manifest['hdf5']
     require(path.stat().st_size<=128*1048576,'DEMO_HDF5_BYTE_CAP')
     require(path.stat().st_size==identity['bytes'] and file_sha256(path)==identity['sha256'],'DATASET_HASH_MISMATCH')
     require(1<=manifest['samples']<=MAX_SAMPLES,'DEMO_SAMPLE_CAP')
     with h5py.File(path,'r') as handle:
-        require(set(handle)=={'X','y','split','client','metadata'} and handle.attrs['format']==FORMAT,'DATASET_LAYOUT')
+        require(set(handle)=={'X','y','split','client','metadata'} and handle.attrs['format']==manifest['format'],'DATASET_LAYOUT')
         require(handle.attrs.get('label_provenance')==PROVENANCE and
                 handle.attrs.get('independent_ground_truth_verified')==False,'HDF5_LABEL_PROVENANCE')
         for name in handle:
@@ -334,9 +367,18 @@ def read_dataset(directory):
         require(meta['y']==int(y[index]),'LABEL_METADATA_MISMATCH')
         digest=hashlib.sha256(x[index].astype('<f4').tobytes()).hexdigest()
         require(digest==meta['tensor_sha256'],'TENSOR_METADATA_HASH')
+        if manifest['format']==FORMAT:
+            core=meta['core']
+            group=hashlib.sha256(core['capture']['capture_sha256'].encode()+canonical_bytes(core['flow_tuple'])).hexdigest()
+            require(meta['group']==group,'DEMO_GROUP_IDENTITY')
         require(digest not in seen,'DUPLICATE_TENSOR_LEAKAGE');seen[digest]=index
         require(meta['group'] not in groups or groups[meta['group']]==int(splits[index]),'CONNECTION_GROUP_LEAKAGE')
         groups[meta['group']]=int(splits[index])
         require(clients[index] in (0,1) if splits[index]==0 else clients[index]==-1,'INVALID_CLIENT_ASSIGNMENT')
     for split in (0,1,2):require(set(y[splits==split])=={0,1},'SPLIT_MISSING_CLASS')
+    if manifest['format']==FORMAT:
+        counts,groups=train_client_summary([(meta['group'],int(y[i]),int(clients[i]))
+                                            for i,meta in enumerate(metadata) if splits[i]==0])
+        require(manifest['client_policy']==CLIENT_POLICY and manifest['train_clients']==counts
+                and manifest['train_client_groups']==groups,'DEMO_CLIENT_SUMMARY_MISMATCH')
     return manifest,x,y,splits,clients,metadata

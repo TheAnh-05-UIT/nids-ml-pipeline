@@ -27,9 +27,7 @@ class QualityDetailTests(unittest.TestCase):
         self.with_csv(True)
 
     def with_csv(self, wrong_width):
-        parent = ROOT.parent / 'task-arm-010/evidence'
-        with tempfile.TemporaryDirectory(prefix='detail-fixture-', dir=parent) as tmp:
-            self.assertTrue(Path(tmp).resolve().is_relative_to(parent.resolve()))
+        with tempfile.TemporaryDirectory(prefix='detail-fixture-') as tmp:
             path = Path(tmp) / 'synthetic.csv'
             header = [*FORMAT_COLUMNS, 'tcp.srcport', 'tcp.dstport', 'Attack_label', 'Attack_type', 'frame.time']
             rows = [(['0'] * 4 + ['80', '443', '1', 'Attack', '1']),

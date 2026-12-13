@@ -50,16 +50,26 @@ class FullTrainer:
 
 
 def run_controller(cfg,output,bind,port):
+    round_count=cfg['total_rounds']
+    require(type(round_count) is int and 1<=round_count<=MAX_ROUNDS,'FULL_CONTROLLER_ROUNDS')
+    require(len(schedule(cfg['pool_counts'],cfg['subset_cap'],cfg['passes'])[1])==round_count,'FULL_JOB_COVERAGE')
+    return run_scheduled_controller(cfg,output,bind,port,template=FullTemplate(cfg['plan_id']),
+                                    round_samples=lambda rid:samples_for(cfg,rid),
+                                    provenance='MIXED_EXPLICIT_PER_SOURCE')
+
+
+def run_scheduled_controller(cfg,output,bind,port,*,template,round_samples,provenance):
     from swop.controller import ControllerConfig
     from swop.controller_io import Journal,ensure
     from swop.controller_receipts import ReceiptStore,ReceiptServer,FIELDS
     from .controller import CNNController
     round_count=cfg['total_rounds']
     require(type(round_count) is int and 1<=round_count<=MAX_ROUNDS,'FULL_CONTROLLER_ROUNDS')
-    require(len(schedule(cfg['pool_counts'],cfg['subset_cap'],cfg['passes'])[1])==round_count,
-            'FULL_JOB_COVERAGE')
+    counts={rid:round_samples(rid) for rid in range(1,round_count+1)}
+    require(all(set(v)==set(PARTICIPANTS) and all(type(n) is int and 1<=n<=4096 for n in v.values())
+                for v in counts.values()),'INVALID_SCHEDULED_COUNTS')
     # Validate common SWOP settings before attaching the full-pool round IDs.
-    probe=ControllerConfig(cfg['sn_url'],cfg['peers'],samples_for(cfg,1),cfg['job_id'],cfg['model_id'],
+    probe=ControllerConfig(cfg['sn_url'],cfg['peers'],counts[1],cfg['job_id'],cfg['model_id'],
         cfg['initial_sha256'],cfg['run_id'],(1,),cfg['startup_timeout'],cfg['round_timeout'],
         cfg['poll_interval'],cfg['request_timeout'],2)
     config=SimpleNamespace(**dict(asdict(probe),round_ids=tuple(range(1,round_count+1))))
@@ -72,7 +82,7 @@ def run_controller(cfg,output,bind,port):
                 ensure(type(body['protocol_version']) is int and body['protocol_version']==1 and body['run_id']==config.run_id
                     and body['job_id']==config.job and body['model_id']==config.model_id
                     and body['sn_instance_id']==self.epoch,'RECEIPT_IDENTITY')
-                ensure(type(body['samples']) is int and body['samples']==samples_for(cfg,rid)[peer],'RECEIPT_SAMPLES')
+                ensure(type(body['samples']) is int and body['samples']==counts[rid][peer],'RECEIPT_SAMPLES')
                 ensure(type(body['global_version']) is int and body['global_version']==rid
                     and type(body['base_version']) is int and body['base_version']==rid-1,'RECEIPT_VERSION')
                 for key in ('base_sha256','global_sha256','base_tensor_sha256','training_start_tensor_sha256','global_tensor_sha256'):
@@ -97,11 +107,11 @@ def run_controller(cfg,output,bind,port):
         receipts=FullReceipts(config,journal)
         server=ReceiptServer(receipts,(bind,port),cfg['request_timeout']).start()
         write_json(target/'ready.json',dict(listener=server.url,model_id=cfg['model_id']))
-        result=FullController(config,journal,receipts,template=FullTemplate(cfg['plan_id'])).run()
+        result=FullController(config,journal,receipts,template=template).run()
         # Keep the final durable receipt response alive until both clients read it.
         time.sleep(3*cfg['request_timeout']+2*cfg['poll_interval']+.5)
         result.update(plan_id=cfg['plan_id'],model_id=cfg['model_id'],job_id=cfg['job_id'],run_id=cfg['run_id'],
-                      label_provenance='MIXED_EXPLICIT_PER_SOURCE',independent_ground_truth_verified=False)
+                      label_provenance=provenance,independent_ground_truth_verified=False)
         write_json(target/'result.json',result);return result
     except BaseException as error:
         try:

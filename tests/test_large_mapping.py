@@ -51,6 +51,118 @@ class LargeMappingTests(unittest.TestCase):
         case.update(enabled=True, block_reason=None)
         return dict(format=MANIFEST, label_policy=POLICY, cases=[case])
 
+    def edit_csv(self, edit):
+        with self.fx.cs.open(newline='', encoding='utf-8') as stream:
+            rows=list(csv.reader(stream))
+        edit(rows)
+        with self.fx.cs.open('w', newline='', encoding='utf-8') as stream:
+            csv.writer(stream).writerows(rows)
+        self.fx.config['csv']=self.fx.identity(self.fx.cs)
+
+    def test_p2b_required_headers_reject_same_width_before_child(self):
+        cases=(('TCP','tcp.checksum'),('TCP','frame.time'),('TCP','Attack_type'),
+               ('ICMP','tcp.dstport'),('ICMP','icmp.seq_le'),('ICMP','ip.src_host'))
+        for i,(protocol,column) in enumerate(cases):
+            with self.subTest(protocol=protocol,column=column):
+                self.fx.write_csv()
+                self.fx.config['protocol']=protocol
+                self.edit_csv(lambda rows: rows[0].__setitem__(rows[0].index(column),'renamed'))
+                with patch('nids_ml.alignment.full.subprocess.Popen',return_value=self.fx.child()) as child:
+                    from nids_ml.cli.full_alignment import full_audit
+                    with self.assertRaisesRegex(AlignmentError,'FULL_CSV_REQUIRED_COLUMNS.*'+column):
+                        full_audit(self.fx.config,self.fx.work,self.fx.work/'artifacts/runs'/f'schema-{i}')
+                    child.assert_not_called()
+
+    def test_p2b_duplicate_header_and_wrong_width_fail_without_child(self):
+        for name,edit,error in (
+                ('duplicate',lambda rows:rows[0].__setitem__(-1,rows[0][0]),'FULL_CSV_HEADER'),
+                ('width',lambda rows:rows[20].pop(),'FULL_CSV_COUNT_OR_WIDTH.*20')):
+            self.fx.write_csv()
+            self.edit_csv(edit)
+            with self.subTest(name=name),patch('nids_ml.alignment.full.subprocess.Popen') as child:
+                from nids_ml.cli.full_alignment import full_audit
+                output=self.fx.work/'artifacts/runs'/name
+                with self.assertRaisesRegex(AlignmentError,error):
+                    full_audit(self.fx.config,self.fx.work,output)
+                child.assert_not_called()
+                self.assertFalse((output/'coverage.json').exists())
+
+    def test_p2b_receipts_reconcile_unique_invalid_conflicting_and_unsupported(self):
+        def edit(rows):
+            header=rows[0]
+            rows[1][header.index('Attack_label')]='invalid'
+            rows[2][header.index('Attack_label')]='1'  # Contradicts the known family Normal.
+            rows[3][header.index('tcp.checksum')]='invalid'
+            rows[5][header.index('frame.time')]='invalid'
+        self.edit_csv(edit)
+        self.fx.rows[3]['ip.proto']='17'
+        report=self.report()
+        expected=dict(protocol='TCP',total_pcap=96,total_csv_rows=96,key_eligible=95,
+                      unique_content=94,unique_content_time=93,mapped_valid_y=91,invalid_label=1,
+                      conflicting_label=1,unsupported=1,ambiguous=0,unmatched=2,clock_blocked=0,
+                      clock_unavailable=0,unknown=5,known_distinct_csv_ordinals=91)
+        self.assertEqual(report.get('reconciliation'),expected)
+        self.assertEqual(self.query('result','SELECT count(*),min(ord),max(ord) FROM c'),[(96,1,96)])
+        self.assertEqual(self.query('result','SELECT ord,kh IS NULL,tod IS NULL FROM c WHERE ord IN (3,5)'),
+                         [(3,1,0),(5,0,1)])
+        self.assertEqual(self.query('result','SELECT source_ordinal,y FROM mapped_labels WHERE source_ordinal<7'),
+                         [(1,None),(2,None),(3,None),(4,None),(5,None),(6,0)])
+
+    def test_p2b_external_audit_decode_and_export_use_same_logical_identity(self):
+        from test_demo_pipeline import FixtureDecoder
+        from test_pcap_decode import record
+        from nids_ml.cli.flow_shards import main as flow_main
+        path=self.fx.work/'manifest.json'
+        path.write_text(json.dumps(self.manifest()),encoding='utf-8')
+        pin=hashlib.sha256(path.read_bytes()).hexdigest()
+        external=self.fx.work/'physical-dataset';external.mkdir()
+        external_pcap=self.fx.pc.rename(external/self.fx.pc.name)
+        self.fx.cs.rename(external/self.fx.cs.name)
+        mapping=self.fx.work/'artifacts/runs/mapping'
+        def common(root):
+            return ['--workspace',str(self.fx.work),'--raw-root',str(root),
+                    '--tshark',str(self.fx.tool),'--tshark-sha256',self.fx.config['toolchain']['tshark_sha256']]
+        config_args=['--config',str(path),'--case',self.fx.config['case_id']]
+        inside_raw=mapping.parent/'raw';inside_raw.mkdir()
+        for root,output,error in (
+                (external,self.fx.work/'outside','FRESH_OUTPUT'),
+                (external,mapping.parent,'FRESH_OUTPUT'),
+                (inside_raw,inside_raw/'out','OUTPUT_INSIDE_RAW_ROOT')):
+            with patch('nids_ml.alignment.full.subprocess.Popen') as child,redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main([*config_args,*common(root),'--output',str(output),'--dry-run']),2)
+                child.assert_not_called()
+            self.assertIn(error,json.loads(stdout.getvalue())['error'])
+        args=[*config_args,*common(external),'--output',str(mapping)]
+        with patch('nids_ml.alignment.full.subprocess.Popen') as child,redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main([*args,'--dry-run']),0,stdout.getvalue())
+            child.assert_not_called()
+        self.assertFalse(mapping.exists())
+        with patch('nids_ml.alignment.full.subprocess.Popen',return_value=self.fx.child()) as child, \
+                redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(args),0,stdout.getvalue())
+            child.assert_called_once()
+        stats=json.loads(stdout.getvalue().splitlines()[-1])
+        self.assertEqual(stats['reconciliation']['mapped_valid_y'],96)
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),pin)
+        records=[]
+        for i,row in enumerate(self.fx.rows,1):
+            original=record(i)
+            records.append(replace(original,fields=tuple(replace(f,show=row.get(f.name) or f.show,
+                value=row['frame.time_epoch'] if f.name=='timestamp' else f.value) for f in original.fields)))
+        cache=self.fx.work/'artifacts/runs/cache'
+        with patch.object(FixtureDecoder,'records_by_path',{str(external_pcap):records}), \
+             patch('nids_ml.flows.mapped.LargeFlowDecoder',FixtureDecoder),redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(flow_main(['decode','--mapping',str(mapping),'--output',str(cache),*common(external)]),
+                             0,stdout.getvalue())
+        decoded=json.loads(stdout.getvalue().splitlines()[-1])
+        self.assertEqual(decoded['source'],{kind:self.fx.config[kind] for kind in ('pcap','csv')})
+        self.assertEqual(decoded['counts']['input_packets'],96)
+        self.assertEqual(decoded['counts'].get('feature_packets'),96,decoded['quarantine_reasons'])
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(flow_main(['export','--cache',str(cache),'--workspace',str(self.fx.work),
+                '--output',str(self.fx.work/'artifacts/runs/hdf5')]),0,stdout.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue().splitlines()[-1])['shape'][1:],[20,11,1])
+
     def test_complete_compact_tcp_annotations_keep_index_hash(self):
         report = self.report()
         self.assertEqual(report['annotations']['mapped_packets'], 96)
@@ -143,6 +255,8 @@ class LargeMappingTests(unittest.TestCase):
         report = self.report()
         self.assertEqual(report['annotations']['mapped_packets'], 96)
         self.assertEqual(report['annotations']['counts'], [dict(y=1, attack_type='DDoS_ICMP', packets=96)])
+        self.assertEqual(report['PCAP']['keys'],{'ICMP_KEY_AVAILABLE':96})
+        self.assertEqual(report['reconciliation']['protocol'],'ICMP')
         self.assertEqual(self.query('result', 'SELECT DISTINCT length(kh) FROM p'), [(13,)])
         self.assertIn('lacks type/code/identifier', report['key_limitations'])
 
@@ -162,6 +276,7 @@ class LargeMappingTests(unittest.TestCase):
         self.fx.rows[1].update({k: v for k, v in self.fx.rows[0].items() if k != 'frame.number'})
         report = self.report()
         self.assertEqual(report['mapping']['time_counts'].get('AMBIGUOUS'), 2)
+        self.assertEqual(report['reconciliation']['ambiguous'],2)
         self.assertIsNone(self.query('result', 'SELECT y FROM mapped_labels WHERE source_ordinal=1')[0][0])
 
     def test_clock_disagreement_keeps_all_labels_unknown(self):
@@ -174,6 +289,7 @@ class LargeMappingTests(unittest.TestCase):
         report = self.report()
         self.assertFalse(report['mapping']['clock']['time_witness_enabled'])
         self.assertEqual(report['annotations']['unknown_packets'], 96)
+        self.assertEqual(report['reconciliation']['clock_blocked'],96)
 
     def test_compact_key_preserves_direction_protocol_and_exact_field_values(self):
         row = dict(self.fx.rows[0])

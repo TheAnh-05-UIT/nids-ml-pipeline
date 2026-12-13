@@ -119,6 +119,10 @@ class FlowShardReader:
     provenance=PROVENANCE
     completion_status='COMPLETE_MAPPED_FLOW_SHARDS'
     maximum_shards=2048
+    layout=LAYOUT
+
+    def _check_extra_layout(self,handle):
+        pass
 
     def _manifest_scope(self,m):
         require(m['split']=='UNASSIGNED' and m['training_ready'] is False,'UNEXPECTED_TRAINING_READINESS')
@@ -140,14 +144,15 @@ class FlowShardReader:
             require(path.stat().st_size==entry['bytes'] and path.stat().st_size<=64*1048576
                     and file_sha256(path)==entry['sha256'],'SHARD_SHA256_OR_SIZE')
             with h5py.File(path,'r') as handle:
-                require(set(handle)==set(LAYOUT) and handle.attrs.get('format')==self.format
+                require(set(handle)==set(self.layout) and handle.attrs.get('format')==self.format
                         and handle.attrs.get('label_provenance')==self.provenance
                         and handle.attrs.get('independent_ground_truth_verified')==False,'SHARD_LAYOUT_OR_ATTRIBUTES')
-                for name,(dtype,tail) in LAYOUT.items():
+                for name,(dtype,tail) in self.layout.items():
                     require(isinstance(handle.get(name,getlink=True),h5py.HardLink),'UNSAFE_HDF5_LINK')
                     item=handle[name]
                     require(isinstance(item,h5py.Dataset) and not item.is_virtual and not item.external
                             and item.shape==(entry['samples'],*tail) and item.dtype==np.dtype(dtype),'SHARD_DATASET_SCHEMA')
+                self._check_extra_layout(handle)
             self.identities.append((path,file_signature(path),entry)); total+=entry['samples']
         require(type(m['samples']) is int and total==m['samples'] and m['shape']==[total,20,11,1],'SHARD_TOTAL_COUNT')
 
@@ -158,12 +163,13 @@ class FlowShardReader:
         import h5py
         import numpy as np
         require(type(batch_size) is int and 1<=batch_size<=256 and type(metadata) is bool,'BATCH_SIZE_1_TO_256')
+        require(not metadata or 'metadata' in self.layout,'SHARD_METADATA_NOT_EXPORTED')
         for path,signature,entry in self.identities:
             require(file_signature(path)==signature and file_sha256(path)==entry['sha256'],'SHARD_CHANGED_BEFORE_READ')
             with h5py.File(path,'r') as handle:
                 for start in range(0,entry['samples'],batch_size):
                     end=min(start+batch_size,entry['samples'])
-                    batch={name:handle[name][start:end] for name in LAYOUT if metadata or name!='metadata'}
+                    batch={name:handle[name][start:end] for name in self.layout if metadata or name!='metadata'}
                     require(np.isfinite(batch['X']).all() and ((batch['X']>=0)&(batch['X']<=1)).all()
                             and np.isin(batch['y'],[0,1]).all(),'INVALID_FLOW_BATCH')
                     for i in range(end-start):

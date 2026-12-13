@@ -103,6 +103,7 @@ def run_controller(cfg,output,bind,port,*,template=None):
     from swop.controller_io import Journal
     from swop.controller_receipts import ReceiptStore,ReceiptServer
     from .controller import CNNController,ControllerConfig
+    from .readiness import ClientReadiness, READY_KIND
     target=fresh_output(output);target.mkdir()
     journal=Journal(target/'events.jsonl');server=None;stop=threading.Event()
     handlers={}
@@ -113,10 +114,24 @@ def run_controller(cfg,output,bind,port,*,template=None):
     try:
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT,signal.SIGTERM):handlers[sig]=signal.signal(sig,lambda *_:stop.set())
-        store=ReceiptStore(cc,journal)
+        readiness=None
+        if 'pilot' in cfg:
+            raw=read_artifact(cfg['initial_weights'],template=template)
+            _,_,tensor=validate_artifact(raw,template=template)
+            readiness=ClientReadiness(cfg,tensor,journal)
+
+        class DispatchReceiptStore(ReceiptStore):
+            def accept(self,body):
+                if readiness is not None and isinstance(body,dict) and body.get('kind')==READY_KIND:
+                    return readiness.accept(body)
+                return super().accept(body)
+
+        store=DispatchReceiptStore(cc,journal) if readiness is not None else ReceiptStore(cc,journal)
         server=ReceiptServer(store,(bind,port),cfg['request_timeout']).start()
         write_json(target/'ready.json',dict(listener=server.url,model_id=cc.model_id))
-        result=CNNController(cc,journal,store,stop=stop,template=template).run()
+        if readiness is not None:
+            journal.event('CONTROLLER_LISTENING',job_id=cfg['job_id'],run_id=cfg['run_id'])
+        result=CNNController(cc,journal,store,stop=stop,template=template,readiness=readiness).run()
         stop.wait(3*cfg['request_timeout']+2*cfg['poll_interval']+.5)
         result=dict(result,model_id=cc.model_id,job_id=cfg['job_id'],run_id=cfg['run_id'],
                     label_provenance='DATASET_PROVIDED_MAPPED',independent_ground_truth_verified=False)

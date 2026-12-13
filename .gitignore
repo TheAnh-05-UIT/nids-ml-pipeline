@@ -1,9 +1,12 @@
 # Keep source and examples; exclude local data, generated files and secrets.
 # Giữ source và ví dụ; loại dữ liệu local, file sinh ra và secrets khỏi Git.
-# Only README.md documentation is included in Git at every source directory.
-# Chỉ giữ tài liệu README.md trong Git; Markdown tên khác được giữ local.
 *.md
 !README.md
+# Keep reviewed public Markdown documentation alongside the README files.
+!/docs/*.md
+/audit-reports/
+/refactor-plan/
+/configs/experiment-runtime-lock.json
 
 # Dataset và dữ liệu dẫn xuất: chỉ giữ hướng dẫn và markers thư mục.
 /data/**
@@ -54,6 +57,7 @@ dist/
 *.ckpt.*
 *.pb
 *.tflite
+*.iutfw
 # PCAP và index phát sinh cũng không được commit nếu nằm ngoài data/artifacts.
 *.pcap
 *.pcapng
@@ -98,7 +102,14 @@ dist/
 !.env.example
 *.pem
 *.key
+id_rsa
+id_ed25519
+/secrets/
+/credentials*
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
+
+# Keep the archived course draft local.
+/notebooks/NT120_DoAn_NhomXX_FlowCnnDdos.ipynb

@@ -23,11 +23,8 @@ from nids_ml.eda.semantics import DEFINITIONS,LABELS,value_kind,safe_example,pay
 
 @contextmanager
 def scratch():
-    parent=ROOT.parent/'task-arm-010/evidence'
-    with tempfile.TemporaryDirectory(prefix='data001b-fixture-',dir=parent) as directory:
-        path=Path(directory)
-        if not path.resolve().is_relative_to(parent.resolve()):raise ValueError('Unsafe fixture directory')
-        yield path
+    with tempfile.TemporaryDirectory(prefix='data001b-fixture-') as directory:
+        yield Path(directory)
 
 
 def csv_fixture(path,header,rows):

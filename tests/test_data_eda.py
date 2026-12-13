@@ -23,11 +23,9 @@ from nids_ml.data.inventory import discover, fingerprint
 
 class SyntheticEdaTests(unittest.TestCase):
     def setUp(self):
-        evidence = ROOT.parent / 'task-arm-010/evidence'
-        self.tmp = tempfile.TemporaryDirectory(prefix='data001-fixture-', dir=evidence)
-        self.base = Path(self.tmp.name)
-        self.assertTrue(self.base.resolve().is_relative_to(evidence.resolve()))
+        self.tmp = tempfile.TemporaryDirectory(prefix='data001-fixture-')
         self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
         self.ws = self.base / 'synthetic-workspace'
         for path in ('data/raw', 'artifacts/runs', 'configs'):
             (self.ws / path).mkdir(parents=True, exist_ok=True)

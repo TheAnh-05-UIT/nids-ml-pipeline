@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import queue
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -68,13 +69,24 @@ class Budget:
         except (ValueError,OSError) as error:self.error=str(error);return 1
 
 
-def verified_source(manifest,workspace):
+def verified_source(manifest,workspace,*,raw_root=None):
     if set(manifest)!={'path','sha256','size_bytes'}:raise AlignmentError('SOURCE_MANIFEST_KEYS')
     value=manifest['path']
-    if type(value) is not str or '\\' in value or Path(value).is_absolute() or '..' in Path(value).parts:
+    if (type(value) is not str or '\\' in value or ':' in value or '\0' in value
+            or any(part in ('','.','..') or part.endswith((' ','.')) or PureWindowsPath(part).is_reserved()
+                   for part in value.split('/'))):
         raise AlignmentError('SOURCE_RELATIVE_PATH')
-    path=regular_file(Path(workspace)/value)
-    if not path.resolve().is_relative_to((Path(workspace)/'data/raw').resolve()):raise AlignmentError('SOURCE_OUTSIDE_RAW')
+    parts=value.split('/')
+    if parts[:2]!=['data','raw'] or len(parts)<3:
+        raise AlignmentError('SOURCE_OUTSIDE_RAW')
+    root=Path(workspace).absolute()/'data/raw' if raw_root is None else Path(raw_root)
+    if raw_root is not None and (not root.is_absolute() or '..' in root.parts or not root.is_dir()):
+        raise AlignmentError('ABSOLUTE_RAW_ROOT_DIRECTORY_REQUIRED')
+    path=regular_file(root.joinpath(*parts[2:]))
+    for component in (path,*path.parents):
+        if getattr(component.lstat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise AlignmentError('RAW_SOURCE_REPARSE_POINT')
+    if not path.resolve().is_relative_to(root.resolve()):raise AlignmentError('SOURCE_OUTSIDE_RAW')
     signature=file_signature(path)
     if signature[2]!=manifest['size_bytes'] or file_sha256(path)!=manifest['sha256']:
         raise AlignmentError('SOURCE_IDENTITY_MISMATCH')
@@ -195,19 +207,33 @@ def key_storage(row):
     return hashlib.sha256(raw).digest(),raw.decode('ascii')
 
 
-def ingest_csv(db,path,source_sha,budget,progress=None,*,record_factory=make_record,key_encoder=key_storage):
+def checked_csv_header(lines,reader,required_columns):
+    try:
+        header=lines.record(reader)
+    except StopIteration:
+        raise AlignmentError('FULL_CSV_HEADER') from None
+    if len(header)!=63 or len(set(header))!=len(header):
+        raise AlignmentError('FULL_CSV_HEADER')
+    missing=sorted(set(required_columns)-set(header))
+    if missing:
+        raise AlignmentError('FULL_CSV_REQUIRED_COLUMNS:'+','.join(missing))
+    return header
+
+
+def ingest_csv(db,path,source_sha,budget,progress=None,*,record_factory=make_record,key_encoder=key_storage,
+               required_columns=()):
     old=csv.field_size_limit(1048576);counts=Counter();previous=None;regressions=0
     try:
         with path.open(encoding='utf-8-sig',newline='') as file:
             lines=BoundedLines(file,1048576);reader=csv.reader(lines,strict=True)
-            header=lines.record(reader)
-            if len(header)!=63 or len(set(header))!=len(header):raise AlignmentError('FULL_CSV_HEADER')
+            header=checked_csv_header(lines,reader,required_columns)
             ordinal=0
             while True:
                 try:values=lines.record(reader)
                 except StopIteration:break
                 ordinal+=1
-                if ordinal>budget.limits.record_cap or len(values)!=len(header):raise AlignmentError('FULL_CSV_COUNT_OR_WIDTH')
+                if ordinal>budget.limits.record_cap or len(values)!=len(header):
+                    raise AlignmentError(f'FULL_CSV_COUNT_OR_WIDTH:ordinal={ordinal}:width={len(values)}')
                 item=dict(zip(header,values));row=record_factory(item,source_sha256=source_sha,ordinal=ordinal,kind='csv',ordinal_ceiling=budget.limits.record_cap)
                 kh,kj=key_encoder(row)
                 label,kind=item.get('Attack_label',''),item.get('Attack_type','')
@@ -225,14 +251,15 @@ def ingest_csv(db,path,source_sha,budget,progress=None,*,record_factory=make_rec
     finally:csv.field_size_limit(old)
 
 
-def ingest_pcap(db,stream,source_sha,budget,progress=None,*,record_factory=make_record,key_encoder=key_storage):
+def ingest_pcap(db,stream,source_sha,budget,progress=None,*,record_factory=make_record,key_encoder=key_storage,
+                key_available='TCP_KEY_AVAILABLE'):
     previous=None;regressions=0;counts=Counter();count=0
     for ordinal,item in stream.rows():
         row=record_factory(item,source_sha256=source_sha,ordinal=ordinal,kind='pcap',ordinal_ceiling=budget.limits.record_cap)
         kh,kj=key_encoder(row)
         db.execute('INSERT INTO p VALUES(?,?,?,?,?,?,?)',(ordinal,kh,kj,row.timestamp_ns,row.time_of_day_ns,row.relative_seq,row.reason))
         if previous is not None and row.timestamp_ns<previous:regressions+=1
-        previous=row.timestamp_ns;count=ordinal;counts[row.reason or 'TCP_KEY_AVAILABLE']+=1
+        previous=row.timestamp_ns;count=ordinal;counts[row.reason or key_available]+=1
         if count%1024==0:db.commit();budget.check()
         if progress and count%20000==0:progress('pcap',count)
     db.commit()
@@ -241,6 +268,51 @@ def ingest_pcap(db,stream,source_sha,budget,progress=None,*,record_factory=make_
 
 def status_counts(db,table):
     return dict(db.execute('SELECT status,count(*) FROM '+table+' GROUP BY status').fetchall())
+
+
+def reconcile_mapping(db,protocol,matches,annotations,*,pcap_records,csv_rows):
+    """Account for decisions without changing the index or assigning new labels."""
+    from nids_ml.alignment.large import ATTACK_TYPES
+
+    types=','.join('?' for _ in ATTACK_TYPES)
+    unique='UNIQUE_CONTENT_AND_TIME_CANDIDATE'
+    # Check the projection against raw labels even when its own totals balance.
+    projected=f"""SELECT p.ord,p.ts,p.kh,w.status,w.cord,c.ord AS csv_ord,c.alabel,c.atype,
+        CASE WHEN w.status=? AND c.alabel='0' AND c.atype='Normal' THEN 0
+             WHEN w.status=? AND c.alabel='1' AND c.atype IN ({types}) THEN 1 END AS expected_y,
+        CASE WHEN w.status=? AND c.alabel IN ('0','1')
+             AND (c.atype='Normal' OR c.atype IN ({types})) THEN 1 ELSE 0 END AS recognized
+        FROM p LEFT JOIN witnessed w ON p.ord=w.pord LEFT JOIN c ON w.cord=c.ord"""
+    values=(unique,unique,*ATTACK_TYPES,unique,*ATTACK_TYPES)
+    row=db.execute(f"""WITH raw AS ({projected})
+        SELECT count(*),count(raw.kh),count(CASE WHEN raw.status=? THEN 1 END),
+           count(raw.expected_y),
+           count(DISTINCT CASE WHEN raw.expected_y IS NOT NULL THEN raw.cord END),
+           count(CASE WHEN raw.status=? AND raw.expected_y IS NULL AND raw.recognized=1 THEN 1 END),
+           count(CASE WHEN raw.status=? AND raw.expected_y IS NULL AND raw.recognized=0 THEN 1 END),
+           count(CASE WHEN m.timestamp_ns IS NOT raw.ts
+                OR m.mapping_status IS NOT raw.status OR m.csv_ordinal IS NOT raw.cord
+                OR m.source_attack_type IS NOT raw.atype OR m.y IS NOT raw.expected_y
+                OR (raw.status=? AND raw.csv_ord IS NULL)
+                OR (raw.status!=? AND raw.cord IS NOT NULL) THEN 1 END)
+        FROM raw JOIN mapped_labels m ON m.source_ordinal=raw.ord""",
+        (*values,unique,unique,unique,unique,unique)).fetchone()
+    p,k,t,known,distinct,conflicting,invalid,mismatch=row
+    csv_count=db.execute('SELECT count(*) FROM c').fetchone()[0]
+    time=matches['time_counts']
+    status_fields={'unsupported':'UNSUPPORTED_OR_INVALID','ambiguous':'AMBIGUOUS','unmatched':'UNMATCHED',
+                   'clock_blocked':'BLOCKED_CLOCK_WITNESS','clock_unavailable':'CLOCK_UNAVAILABLE'}
+    counts={name:time.get(status,0) for name,status in status_fields.items()}
+    if (mismatch or p!=pcap_records or csv_count!=csv_rows or
+            p!=annotations['packet_count'] or known!=annotations['mapped_packets'] or
+            p-known!=annotations['unknown_packets'] or distinct!=known or
+            t!=time.get(unique,0) or t!=known+conflicting+invalid or
+            p!=t+sum(counts.values()) or not matches['witnessed_max_one_to_one']):
+        raise AlignmentError('MAPPING_RECONCILIATION_MISMATCH')
+    return dict(protocol=protocol,total_pcap=p,total_csv_rows=csv_count,key_eligible=k,
+                unique_content=matches['content_counts'].get('UNIQUE_CONTENT_CANDIDATE',0),
+                unique_content_time=t,mapped_valid_y=known,invalid_label=invalid,conflicting_label=conflicting,
+                **counts,unknown=p-known,known_distinct_csv_ordinals=distinct)
 
 
 def build_matches(db,*,compact=False):

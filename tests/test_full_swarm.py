@@ -98,8 +98,9 @@ class FullSwarmTests(unittest.TestCase):
                 '--ready',fixture/'ready.json','--stop',fixture/'stop'])
             wait(fixture/'ready.json',services);ready=json.loads((fixture/'ready.json').read_bytes())
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+            # Local Windows processes can spend tens of seconds importing TensorFlow.
             cfg.update(sn_url=ready['sn_url'],peers=ready['peers'],controller_url=f'http://127.0.0.1:{port}',
-                round_timeout=30.,startup_timeout=30.,poll_interval=.05,request_timeout=1.)
+                round_timeout=30.,startup_timeout=90.,poll_interval=.05,request_timeout=5.)
             config=output/'job.json';write_json(config,cfg);cfg=load_job(config)
             cli=ROOT/'scripts/run_full_swarm.py'
             controller=launch('controller',service_python,cli,['controller','--config',config,'--port',port,
@@ -133,8 +134,8 @@ class FullSwarmTests(unittest.TestCase):
             v['training']['subset']['reference_sha256']='0'*64;bad.write_text(json.dumps(v))
             with self.assertRaisesRegex(ValueError,'FULL_REFERENCE_CONTRIBUTION'):
                 verify_exchange(cfg,output/'controller',output/'sl-a',output/'sl-b',self.fx.output)
-            evidence=workspace/'task-arm-014c/full-pool-training-20261122'
-            evidence.mkdir(exist_ok=True)
+            evidence=ROOT/'artifacts/runs/full-swarm-test-evidence'
+            evidence.mkdir(parents=True,exist_ok=True)
             write_json(evidence/('LOOPBACK_REPLAY-'+uuid4().hex[:12]+'.json'),dict(report,pool_counts=cfg['pool_counts'],synthetic_fixture=True,native_ARM64=False,
                 external_service_sources_modified=False,physical_multihost=False))
         finally:

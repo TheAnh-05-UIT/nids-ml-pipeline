@@ -5,8 +5,11 @@ import hashlib
 import re
 
 from .contract import CNNTemplate, require
+from nids_ml.data.catalog import MEMBER_FORMAT
 from nids_ml.flows.mapped import readonly
+from nids_ml.pcap.decoder import file_sha256, file_signature, regular_file
 from nids_ml.storage.partitioned import PartitionReader
+from nids_ml.storage import cloud_pilot
 from nids_ml.training.batched import model_description, model_identity
 
 SUBSET_POLICY = 'SHA_ORDER_ROTATION_WITHOUT_REPLACEMENT_WITHIN_ROUND/1.0.0'
@@ -28,10 +31,57 @@ class RoundReader(PartitionReader):
     Lọc subset bằng SQL trước shuffle; không dùng nhãn để chọn mẫu hoặc sửa split.
     """
     def __init__(self, directory, workspace, client, round_id, cap=4096, **kwargs):
+        self._validate_round(client, round_id, cap)
+        super().__init__(directory, workspace, **kwargs)
+        self._reused_catalog = False
+        self._select_round(client, round_id, cap)
+
+    @classmethod
+    def from_verified(cls, verified, client, round_id, cap=4096):
+        """Create a round selection over an audited, process-local catalog."""
+        cls._validate_round(client, round_id, cap)
+        require(type(verified) is PartitionReader, 'ROUND_REQUIRES_VERIFIED_PARTITION')
+        view = cls.__new__(cls)
+        for field in ('directory', 'workspace', 'manifest', 'index', 'signature',
+                      'inputs', 'overrides', 'scratch', 'budget', 'progress'):
+            setattr(view, field, getattr(verified, field))
+        # The shard readers retain identities and metadata only. HDF5 and SQLite
+        # handles are still opened and closed inside each batch iterator.
+        view.readers = verified.readers.copy()
+        view._reused_catalog = True
+        view._check_reused_files()
+        view._select_round(client, round_id, cap)
+        return view
+
+    def _check_reused_index(self):
+        if self._reused_catalog:
+            require(file_signature(regular_file(self.index)) == self.signature,
+                    'CATALOG_CHANGED_AFTER_VERIFICATION')
+
+    def _check_reused_files(self):
+        self._check_reused_index()
+        if self.manifest['format'] == MEMBER_FORMAT:
+            self.verify_pair_member_manifest(self.manifest)
+        if self.manifest['format'] == cloud_pilot.MEMBER:
+            cloud_pilot.check_member_pins(self.directory,self.manifest)
+        for dataset_id, reader in self.readers.items():
+            require(file_sha256(regular_file(reader.directory/'manifest.json')) == dataset_id,
+                    'SOURCE_MANIFEST_CHANGED')
+            for path, signature, _ in reader.identities:
+                require(file_signature(regular_file(path)) == signature, 'SOURCE_SHARD_CHANGED')
+
+    def preflight(self, split, client=None):
+        if self._reused_catalog:
+            self._check_reused_files()
+        return super().preflight(split, client)
+
+    @staticmethod
+    def _validate_round(client, round_id, cap):
         require(type(client) is int and client in (0,1) and type(round_id) is int
                 and round_id in (1,2) and type(cap) is int and 2<=cap<=4096, 'ROUND_SUBSET_CONFIG')
+
+    def _select_round(self, client, round_id, cap):
         self.client, self.round_id, self.cap = client, round_id, cap
-        super().__init__(directory, workspace, **kwargs)
         self.pool = sum(self.manifest['client_counts'][str(client)]['train'].values())
         self.size = min(cap,self.pool)
         self.offset = ((round_id-1)*self.size)%self.pool
@@ -63,6 +113,7 @@ class RoundReader(PartitionReader):
         return super().counts(split,client)
 
     def selected_ids(self):
+        self._check_reused_index()
         where,args=self.selection('train',self.client)
         with readonly(self.index) as db:
             return [row[0] for row in db.execute('SELECT id FROM samples WHERE '+where+' ORDER BY id',args)]

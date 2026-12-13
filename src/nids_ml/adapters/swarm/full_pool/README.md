@@ -50,7 +50,7 @@ RPi5, where both completed catalogs already exist:
 ```bash
 (
   set -euo pipefail
-  cd /home/ubuntu/nids-ml-pipeline
+  cd "$NIDS_REPO"
   git pull --ff-only origin main
   PIN="$(git rev-parse HEAD)"
   test -z "$(git status --porcelain -- src scripts pyproject.toml)"

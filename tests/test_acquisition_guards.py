@@ -26,10 +26,10 @@ class AcquisitionGuardTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_headers({'Content-Type': 'text/html', 'Content-Length': '100'}, 200, 'www.kaggle.com')
     def test_existing_file_is_preserved_without_network(self):
-        evidence = ROOT.parent / 'task-arm-010/evidence'
-        with tempfile.TemporaryDirectory(prefix='acquire-guard-', dir=evidence) as tmp:
-            workspace = Path(tmp)
-            self.assertTrue(workspace.resolve().is_relative_to(evidence.resolve()))
+        with tempfile.TemporaryDirectory(prefix='acquire-guard-') as tmp:
+            workspace = Path(tmp) / 'workspace'
+            evidence = Path(tmp) / 'evidence'
+            evidence.mkdir()
             path = workspace / 'data/raw/edge-iiotset/kaggle-v5' / NAME
             path.parent.mkdir(parents=True)
             path.write_bytes(b'SYNTHETIC guard marker, not dataset')

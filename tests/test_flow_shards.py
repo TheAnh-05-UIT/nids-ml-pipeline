@@ -112,9 +112,74 @@ class FlowShardTests(unittest.TestCase):
         cache,_=self.cache(mapping);stats=Counter();list(iter_tensors(cache,stats))
         self.assertEqual(stats['excluded_mixed'],1)
 
+    def test_p2b_mixed_attack_family_overflow_remains_explicit_metadata(self):
+        mapping=self.mapping('attack',1,unknown_tail=True)
+        with closing(sqlite3.connect(mapping/'alignment.sqlite')) as db:
+            ordinal=db.execute("SELECT pord FROM witnessed WHERE status='UNMATCHED'").fetchone()[0]
+            db.execute("UPDATE witnessed SET status='UNIQUE_CONTENT_AND_TIME_CANDIDATE',cord=? WHERE pord=?",
+                       (ordinal,ordinal))
+            db.execute("UPDATE c SET atype='DDoS_TCP' WHERE ord=?",(ordinal,));db.commit()
+        csv_path=self.work/'data/raw/attack.csv'
+        lines=csv_path.read_text().splitlines()
+        lines[ordinal]='1,DDoS_TCP'
+        csv_path.write_text('\n'.join(lines)+'\n',encoding='utf-8')
+        coverage=mapping/'coverage.json'
+        report=json.loads(coverage.read_text())
+        report['sources']['csv'].update(size_bytes=csv_path.stat().st_size,sha256=file_sha256(csv_path))
+        coverage.write_text(json.dumps(report),encoding='utf-8')
+        self.refresh_mapping(mapping)
+        cache,_=self.cache(mapping)
+        stats=Counter();items=list(iter_tensors(cache,stats))
+        self.assertEqual(stats['eligible_flow_windows'],24)
+        mixed=[(tensor,meta) for tensor,meta in items if meta['attack_type']=='MULTI_ATTACK']
+        self.assertEqual(len(mixed),1)
+        tensor,meta=mixed[0]
+        self.assertEqual(tensor.shape,(20,11,1))
+        self.assertEqual(meta['core']['retained_packet_count'],20)
+        self.assertEqual(meta['core']['real_packet_count'],22)
+        self.assertEqual((meta['y'],meta['attack_types']),(1,['DDoS_HTTP','DDoS_TCP']))
+
     def test_uncertain_packet_quarantines_all_flows_in_its_window(self):
         cache,_=self.cache(self.mapping(poison=True)); stats=Counter(); items=list(iter_tensors(cache,stats))
         self.assertEqual(stats['excluded_quarantine'],8);self.assertEqual(len(items),16)
+
+    def test_p2b_outside_damage_precedes_scope_at_exact_boundary(self):
+        for name,reason in (('valid',None),('malformed','MALFORMED_PACKET'),
+                            ('truncated','TRUNCATED_CAPTURE'),('marked','FIXTURE_DECODER_QUARANTINE')):
+            with self.subTest(name=name):
+                mapping=self.mapping(name)
+                source=self.work/'data/raw'/f'{name}.pcap'
+                with closing(sqlite3.connect(mapping/'alignment.sqlite')) as db:
+                    anchor=db.execute('SELECT min(ts) FROM p').fetchone()[0]
+                    ordinal=db.execute('SELECT ord FROM p ORDER BY ts,ord LIMIT 1 OFFSET 1').fetchone()[0]
+                    timestamp=anchor+10_000_000_000
+                    db.execute('UPDATE p SET ts=?,kh=NULL WHERE ord=?',(timestamp,ordinal))
+                    db.execute("UPDATE witnessed SET status='UNSUPPORTED_OR_INVALID',cord=NULL WHERE pord=?",(ordinal,))
+                    db.commit()
+                records=FixtureDecoder.records_by_path[str(source)]
+                value=records[ordinal-1]
+                stamp=f'{timestamp//10**9}.{timestamp%10**9:09d}'
+                protocols=('geninfo','frame','eth','arp')
+                if name=='malformed':
+                    protocols+=('_ws.malformed',)
+                records[ordinal-1]=replace(value,all_protocols=protocols,
+                    quarantine_reason=reason if name=='marked' else None,fields=tuple(
+                    replace(f,show=(stamp if f.name=='frame.time_epoch' else
+                                    '53' if f.name=='frame.cap_len' and name=='truncated' else f.show),
+                            value=stamp if f.name=='timestamp' else f.value) for f in value.fields))
+                self.refresh_mapping(mapping)
+                cache,report=self.cache(mapping,name+'-cache')
+                stats=Counter();items=list(iter_tensors(cache,stats))
+                with closing(sqlite3.connect(cache/'packets.sqlite')) as db:
+                    self.assertEqual(db.execute('SELECT ord,ts,window_id,poison FROM packets WHERE ord=?',
+                                               (ordinal,)).fetchone(),(ordinal,timestamp,0,int(reason is not None)))
+                    self.assertEqual(db.execute('SELECT poison FROM windows ORDER BY id').fetchall(),
+                                     [(int(reason is not None),),(0,),(0,)])
+                self.assertEqual(report['counts']['input_packets'],48)
+                self.assertEqual(report['counts'].get('outside_ipv4_tcp_udp_icmp',0),int(reason is None))
+                self.assertEqual(report['counts'].get('quarantined_packets',0),int(reason is not None))
+                self.assertEqual(report.get('quarantine_reasons',{}),{reason:1} if reason else {})
+                self.assertEqual(len(items),16 if reason else 24)
 
     def test_cache_and_shard_output_are_deterministic_for_input_order(self):
         a,_=self.cache(self.mapping()); b,_=self.cache(self.mapping('attack',1),'b')

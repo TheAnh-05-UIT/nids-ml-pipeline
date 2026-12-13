@@ -18,6 +18,7 @@ dependencies = []
 # Chỉ người dùng exporter mới cần extra này; data tools không tự kéo HDF5/ML.
 # Pins đã kiểm local; chưa là transitive lock hoặc native ARM64 validation.
 hdf5 = ["numpy==1.26.4", "h5py==3.16.0"]
+cnn = ["numpy==1.26.4", "h5py==3.16.0", "tensorflow==2.15.1", "keras==2.15.0"]
 
 [project.scripts]
 nids-data = "nids_ml.cli.eda:main"

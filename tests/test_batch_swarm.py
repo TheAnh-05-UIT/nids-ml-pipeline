@@ -26,6 +26,7 @@ from nids_ml.adapters.swarm.batch_data import CatalogTemplate,RoundReader,SUBSET
 from nids_ml.adapters.swarm.batch_job import bootstrap,load_batch_job,main
 from nids_ml.adapters.swarm.batch_client import BatchTrainer,RoundBudget,run_batch_client
 from nids_ml.adapters.swarm.contract import CNNTemplate,context,encode_weights,validate_artifact,sha,write_json
+from nids_ml.storage.partitioned import PartitionReader
 from nids_ml.training.batched import model_identity,TrainingLimits
 
 
@@ -36,6 +37,40 @@ def weights(value=0.):
 class BatchContractTests(unittest.TestCase):
     def setUp(self):
         self.template=CatalogTemplate('sha256:'+'1'*64)
+
+    def test_p4_frozen_member_validation_uses_audit_families(self):
+        from nids_ml.training.batched import evaluate
+        spec=SimpleNamespace(manifest={'format':'nids-ddos-connection-catalog/1.0.0',
+            'audit':{'strata':[{'family':f} for f in ('Normal','DDoS_HTTP','DDoS_TCP')]}},budget=None,
+            counts=lambda split,client: {'0':1,'1':2})
+        def only_validation(split,client,**kw):
+            self.assertEqual(split,'validation')
+            yield dict(X=np.zeros((3,20,11,1),np.float32),y=np.array([[0],[1],[1]],np.float32),
+                       attack_type=['Normal','DDoS_HTTP','DDoS_TCP'])
+        spec.batches=only_validation
+        trainer=SimpleNamespace(np=np,predict=lambda x:np.array([[.1],[.5],[.8]],np.float32))
+        with patch('nids_ml.models.flow_cnn.train_step',side_effect=AssertionError('No optimizer update')):
+            result=evaluate(trainer,spec,'validation')
+        self.assertEqual(result['overall']['confusion_matrix'],[[1,0],[0,2]])
+        self.assertTrue(all(x['samples']==1 for x in result['per_family'].values()))
+
+    def test_p4_pilot_binding_rejects_wrong_initial_train_membership_and_alias(self):
+        from nids_ml.adapters.swarm.batch_job import validate_pilot_binding,PILOT_INITIAL_TENSOR_SHA256
+        cfg={'pilot':dict(mode='iid',pair_id='sha256:'+'a'*64,manifest_sha256='b'*64,
+            memberships={'sl-a':'c'*64,'sl-b':'d'*64},
+            corpus={k:'e'*64 for k in ('all','train','validation','test')}),
+            'subset_cap':4096,'pool_samples':dict.fromkeys(('sl-a','sl-b'),375),
+            'samples':dict.fromkeys(('sl-a','sl-b'),375),'round_ids':[1,2],'epochs':1,'batch_size':64,
+            'initial_weights':'initial.iutfw','sn_url':'http://sn:8000','controller_url':'http://controller:9200',
+            'peers':{'sl-a':'http://sl-a:9000','sl-b':'http://sl-b:9000'}}
+        validate_pilot_binding(cfg,PILOT_INITIAL_TENSOR_SHA256)
+        with self.assertRaisesRegex(ValueError,'PILOT_INITIAL_TENSOR'):
+            validate_pilot_binding(cfg,'0'*64)
+        with self.assertRaisesRegex(ValueError,'PILOT_CANONICAL_ENDPOINT_ALIAS'):
+            validate_pilot_binding(dict(cfg,controller_url='http://SN:8000/'),PILOT_INITIAL_TENSOR_SHA256)
+        cfg['pilot']['memberships'].pop('sl-b')
+        with self.assertRaisesRegex(ValueError,'PILOT_MEMBERSHIP'):
+            validate_pilot_binding(cfg,PILOT_INITIAL_TENSOR_SHA256)
 
     def test_catalog_identity_distinct_from_pilot_and_local_architecture(self):
         self.assertNotEqual(self.template.identity,CNNTemplate().identity)
@@ -95,6 +130,64 @@ class BatchReaderTests(unittest.TestCase):
     def tearDown(self):self.fx.tearDown()
     def reader(self,client=0,rid=1,cap=12):
         return RoundReader(self.catalog,self.work,client,rid,cap,scratch=self.catalog)
+
+    def test_verified_pair_rounds_reuse_one_audit_and_preserve_order(self):
+        from nids_ml.storage import partitioned
+        fixture=fixtures.PartitionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        pair,_=fixture.pair(fixture.pair_parent(include_owners=False))
+        for mode in ('iid','non-iid'):
+            member=pair/mode
+            with patch.object(partitioned,'audit_partition_member',wraps=partitioned.audit_partition_member) as audit:
+                verified=PartitionReader(member,fixture.work,scratch=self.catalog)
+                for client in (0,1):
+                    verified.preflight('train',client)
+                    for rid in (1,2):
+                        expected=RoundReader(member,fixture.work,client,rid,4096,scratch=self.catalog)
+                        reused=RoundReader.from_verified(verified,client,rid,4096)
+                        self.assertEqual(reused.report(),expected.report())
+                        for epoch in (None,rid-1):
+                            with contextlib.closing(reused.batches('train',client,batch_size=16,epoch=epoch)) as a:
+                                with contextlib.closing(expected.batches('train',client,batch_size=16,epoch=epoch)) as b:
+                                    self.assertEqual([x['sample_id'] for x in a],[x['sample_id'] for x in b])
+                    with self.assertRaisesRegex(ValueError,'ROUND_SUBSET_CLIENT'):
+                        reused.selection('train',1-client)
+                self.assertEqual(audit.call_count,5)
+            with self.assertRaisesRegex(ValueError,'ROUND_SUBSET_CONFIG'):
+                RoundReader.from_verified(verified,0,3,4096)
+            with contextlib.closing(reused.batches('train',1,batch_size=16,epoch=1)) as batches:
+                self.assertTrue(next(batches)['sample_id'])
+            moved=verified.index.with_suffix('.released')
+            verified.index.rename(moved)
+            moved.rename(verified.index)
+
+    def test_verified_round_rejects_index_and_cached_shard_changes(self):
+        verified=PartitionReader(self.catalog,self.work,scratch=self.catalog)
+        verified.preflight('train',0)
+        view=RoundReader.from_verified(verified,0,1,12)
+        self.assertTrue(view.selected_ids())
+        shard=next(iter(verified.readers.values())).identities[0][0]
+        with shard.open('ab') as stream:stream.write(b'changed')
+        with self.assertRaisesRegex(ValueError,'SOURCE_SHARD_CHANGED'):
+            RoundReader.from_verified(verified,0,2,12)
+        with verified.index.open('ab') as stream:stream.write(b'changed')
+        with self.assertRaisesRegex(ValueError,'CATALOG_CHANGED'):
+            view.selected_ids()
+
+    def test_pilot_runtime_rejects_wrong_reused_context_and_test_access(self):
+        verified=PartitionReader(self.catalog,self.work)
+        cfg={'pilot':{},'catalog_id':'sha256:'+'f'*64,'peers':{'sl-a':'http://a','sl-b':'http://b'}}
+        target=self.work/'artifacts/runs/reused-pilot'
+        with patch('nids_ml.adapters.swarm.batch_client.http_request',
+                   side_effect=AssertionError('Unexpected network call')):
+            with self.assertRaisesRegex(ValueError,'PILOT_VALIDATION_ONLY_THRESHOLD'):
+                run_batch_client(cfg,'sl-a',self.catalog,target,workspace=self.work,
+                                 verified_catalog=verified,skip_test=False)
+            with self.assertRaisesRegex(ValueError,'PILOT_VERIFIED_CATALOG_CONTEXT'):
+                run_batch_client(cfg,'sl-a',self.catalog,target,workspace=self.work,
+                                 verified_catalog=verified,skip_test=True)
+        self.assertFalse(target.exists())
     def setup_job(self):
         output=self.work/'artifacts/runs/job'
         report=bootstrap(self.catalog,self.work,output,{'sn':'http://127.0.0.1:1','sl-a':'http://127.0.0.1:2',
