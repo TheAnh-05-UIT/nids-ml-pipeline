@@ -1,25 +1,24 @@
-# Kiến trúc pipeline
+# Các phần của pipeline NIDS
+
+Pipeline tách việc chuẩn bị dữ liệu, huấn luyện và đánh giá để mỗi kết quả truy được về đầu vào của nó.
 
 ```mermaid
 flowchart LR
- P["PCAP"] --> D["Giải mã TShark"]
- D --> F["Flow hai chiều · 10 giây"]
- L["CSV mapped hoặc nhãn scenario"] --> F
- F --> X["11 features · chuẩn hóa · padding"]
- X --> H["HDF5 và provenance"]
- H --> C["QC, catalog, split theo connection"]
- C --> T["Training theo phương pháp"]
- C --> V["Validation và Final Test"]
- T --> W["Checkpoint đã freeze"]
- W --> V
+ P["PCAP và nhãn nguồn"] --> D["Giải mã và gán nhãn"]
+ D --> F["Luồng hai chiều và tensor"]
+ F --> H["HDF5 và catalog"]
+ H --> T["Training"]
+ H --> E["Validation / Final Test"]
+ T --> W["Checkpoint cố định"]
+ W --> E
 ```
 
-| Package | Chức năng |
+| Bạn muốn theo dõi | Mã nguồn |
 |---|---|
-| `pcap`, `alignment`, `labeling` | Giải mã, chứng cứ gán nhãn và metadata |
-| `flows`, `storage` | Nhóm hai chiều, N20, features, HDF5 |
-| `data` | Catalog, loại trùng và phân nhóm |
-| `models`, `training`, `evaluation` | CNN, optimizer, checkpoint và metric |
-| `adapters/swarm`, `cli` | Tích hợp OpenSwarm và các lệnh gọi pipeline |
+| Đọc gói và đối chiếu nhãn | [pcap](../src/nids_ml/pcap/) · [alignment](../src/nids_ml/alignment/) · [labeling](../src/nids_ml/labeling/) |
+| Tạo luồng, đặc trưng và HDF5 | [flows](../src/nids_ml/flows/) · [storage](../src/nids_ml/storage/) |
+| Chia dữ liệu và gắn nhóm cho client | [Catalog](../src/nids_ml/data/catalog.py) |
+| Đọc kiến trúc CNN, optimizer và phép đo | [models](../src/nids_ml/models/) · [training](../src/nids_ml/training/) · [evaluation](../src/nids_ml/evaluation/) |
+| Theo dõi một vòng với OpenSwarm | [Adapter Swarm](../src/nids_ml/adapters/swarm/) |
 
-Edge và MQTT có đường admission riêng. Catalog xác minh nguồn, loại giá trị không hợp lệ và giữ connection group trong một split hoặc một owner. Lịch vòng chỉ dùng train union. Checkpoint và evaluator gắn với cùng descriptor, feature schema và threshold. [Tiền xử lý](DATA_PREPROCESSING.md) · [Huấn luyện](TRAINING.md)
+Edge-IIoTset và MQTT dùng hai quy trình gán nhãn theo nguồn. Catalog xác minh nguồn và giữ nhóm kết nối nhất quán khi chia tập. Lịch huấn luyện theo vòng được tạo từ Training. Đánh giá dùng checkpoint đã cố định cùng chiều đầu vào, cách chuẩn hóa và ngưỡng phân loại đã công bố. Xem [tiền xử lý](DATA_PREPROCESSING.md), [huấn luyện](TRAINING.md) và [tích hợp OpenSwarm](OPENSWARM_INTEGRATION.md).
