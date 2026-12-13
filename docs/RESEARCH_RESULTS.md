@@ -2,6 +2,21 @@
 
 Thực nghiệm dùng hai EC2 ARM64 và năm phương pháp cùng một checkpoint khởi tạo. Từ 5.529.175 tensor ứng viên, kiểm soát chất lượng giữ lại 3.065.226 tensor. Tập huấn luyện có 2.243.593 mẫu trước cân bằng và 731.800 mẫu sau cân bằng. Validation có 439.491 mẫu, Final Test có 382.142 mẫu. Ngưỡng phân loại là 0,5.
 
+## Cách đọc chỉ số
+
+Trong ma trận nhầm lẫn, TP là tấn công được phát hiện, FP là lưu lượng bình thường bị cảnh báo, FN là tấn công bị bỏ sót và TN là lưu lượng bình thường được nhận đúng.
+
+| Chỉ số | Cách đọc |
+|---|---|
+| Accuracy | Tỷ lệ dự đoán đúng trên tất cả mẫu |
+| Precision | Trong các cảnh báo DDoS, bao nhiêu là tấn công thật `TP / (TP + FP)` |
+| Recall | Trong các tấn công thật, bao nhiêu được phát hiện `TP / (TP + FN)` |
+| F1-score | Trung bình điều hòa của Precision và Recall |
+| Balanced Accuracy | Trung bình của Recall lớp DDoS và tỷ lệ nhận đúng lớp Normal |
+| FPR | Trong lưu lượng bình thường, bao nhiêu bị cảnh báo sai `FP / (FP + TN)` |
+
+Accuracy phụ thuộc tỷ lệ các lớp. F1 tóm tắt phát hiện và độ chính xác của cảnh báo ở mức tổng hợp, nên một loại tấn công ít mẫu vẫn có thể bị bỏ sót nhiều. Đọc thêm ma trận nhầm lẫn, Recall theo loại tấn công và FPR theo nguồn lưu lượng.
+
 ## Validation
 
 | Phương pháp | Accuracy | Precision | Recall | F1 | Balanced accuracy | FPR |
@@ -80,6 +95,12 @@ Baseline đo thời gian thực của bước fit. Swarm đo từ lúc controlle
 ## Kiểm chứng hệ thống phân tán
 
 Mỗi chế độ hoàn thành 108 vòng, 216 lượt đóng góp, 216 ACK và 216 biên nhận hoàn thành. Replay độc lập trên 216 vòng có sai số tuyệt đối tối đa 0,0. Checkpoint cuối của hai client có cùng checksum trong từng chế độ. Kiểm chứng native đạt 9/9 tình huống lỗi đã định trước.
+
+## Nhận xét
+
+- Centralized Learning có F1 cao nhất trên cả hai tập. Local Learning A gần mô hình tập trung trên Final Test nhưng cảnh báo sai nhiều trên MQTT Normal ở Validation. Local Learning B có FPR Validation thấp hơn A nhưng bỏ sót nhiều HTTP Flood hơn.
+- Swarm IID có F1 cao hơn Swarm Non-IID trên hai tập và phát hiện HTTP Flood tốt hơn trong cấu hình đã thử. Centralized Learning và Local Learning A vẫn có Recall HTTP cao hơn cả hai cấu hình Swarm. Trên MQTT Normal của Validation, cả hai Swarm cảnh báo sai nhiều hơn Centralized Learning và Local Learning B.
+- Thời gian thực của bước fit ở các baseline và thời gian từ điều phối tới ghi kết quả bền vững ở Swarm khác phạm vi. So sánh throughput theo tensor đã tiền xử lý. Bộ đếm HTTP body của client đo một phần chi phí trao đổi trên mạng.
 
 ## Phạm vi và giới hạn
 
