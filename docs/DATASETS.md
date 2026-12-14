@@ -1,4 +1,6 @@
-# Nguồn dữ liệu và cách gán nhãn
+# Dataset và nhãn
+
+Nghiên cứu dùng Edge-IIoTset và phần MQTT của CICIoMT2024. Hai nguồn cần quy trình gán nhãn riêng. Tải dữ liệu từ nguồn phát hành và giữ thông tin phiên bản để có thể đối chiếu sau khi xử lý.
 
 | Nguồn | Dữ liệu đầu vào | Cách gán nhãn |
 |---|---|---|

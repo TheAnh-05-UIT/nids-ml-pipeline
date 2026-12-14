@@ -1,14 +1,8 @@
-# Tests / Kiểm thử
+# Kiểm thử NIDS ML Pipeline
 
-Test algorithms and failure cases with small synthetic fixtures.
+Các test dùng fixture tổng hợp để kiểm tra pipeline, model và cách xử lý dữ liệu không hợp lệ. Dùng Python 3.11 với các gói phù hợp. Bài loopback 12 round cần thêm mã SDK và Python dịch vụ có FastAPI, Uvicorn và HTTPX.
 
-Full-pool additions: `test_partitioned_read_speed.py`, `test_full_training_plan.py`,
-`test_native_full_plan.py` and `test_full_swarm.py`. The last suite includes an
-owned 12-round loopback exchange when `NIDS_SERVICE_PYTHON` points to a prepared
-FastAPI/Uvicorn Python and the existing sibling SDK source trees are available.
-Run with the validated Python 3.11 ML runtime; service Python can be separate.
-No remote SSH, Docker or dataset training is performed. Unit fixtures are synthetic.
-Kiểm thuật toán và các trường hợp lỗi bằng fixtures synthetic nhỏ.
+Fixture 12 round nằm trong `test_full_swarm.py`. Đặt `NIDS_SERVICE_PYTHON` thành đường dẫn tuyệt đối đến Python dịch vụ và chuẩn bị các thư mục SDK `independent-sn`, `independent-sl`, `independent-swop` và `independent-user-tf` cùng cấp với checkout. Có thể dùng Python dịch vụ riêng với Python 3.11 của NIDS. Chạy riêng bằng `python -B tests/run_isolated.py --pattern test_full_swarm.py` từ root NIDS.
 
 | Group / Nhóm | Scope / Phạm vi |
 |---|---|
@@ -23,11 +17,9 @@ Kiểm thuật toán và các trường hợp lỗi bằng fixtures synthetic nh
 | `test_flow_cnn` | CNN contracts, forward, checkpoints and tiny synthetic learning |
 | `test_temporal_catalog` | Official MQTT membership, causal validation, full-window embargo, exact dedup, client ownership, portable HDF5 time lineage and separate CLI/format guards |
 
-Fixtures live in small `*_fixtures.py` modules, not in raw dataset copies. Temporary
-files are owned by each test. Fixture metrics must not be reported as Edge-IIoTset
-statistics or detector accuracy. Không dùng PCAP/CSV thật làm synthetic fixture.
+Các module `*_fixtures.py` cung cấp dữ liệu mẫu nhỏ. Mỗi test quản lý file tạm của mình. Số đo từ fixture chỉ dùng để kiểm tra hành vi và phép tính.
 
-## Without CNN training / Không chạy training CNN
+## Kiểm tra dữ liệu và HDF5
 
 ```bash
 python -B -m unittest discover -s tests -p test_data_eda.py -v
@@ -40,30 +32,16 @@ python -B -m unittest discover -s tests -p test_whole_pcap_decode.py -v
 python -B -m unittest discover -s tests -p test_decoded_ordered_flow.py -v
 ```
 
-The HDF5 suite needs the pinned HDF5 extra. `test_flow_extraction` and
-`test_flow_hdf5` each include a CNN-forward check, requiring the validated CNN
-runtime. `test_flow_cnn` includes optimizer updates; full unittest discovery is
-not a no-training check. Chọn đúng suite và dependency trước khi chạy toàn bộ.
+Test HDF5 cần nhóm phụ thuộc `hdf5`. `test_flow_extraction` và `test_flow_hdf5` còn kiểm tra forward pass nên cần runtime CNN. `test_flow_cnn` có bước cập nhật optimizer trên dữ liệu tổng hợp.
 
-Static scaffold checks are separate: `python -B scripts/validate_workspace.py`.
-They do not validate real labels, splits, trained checkpoints or model accuracy.
+Chạy `python -B scripts/validate_workspace.py` để kiểm tra cấu trúc source, schema và import. Khi chạy toàn bộ suite, tách mỗi module thành một tiến trình. TensorFlow có thể giữ RAM sau test CNN và làm vượt ngưỡng RSS 256 MiB của test kiểm tra dữ liệu.
 
-Run the full suite in **fresh processes per module**: TensorFlow remains resident
-after CNN tests and can otherwise trip the intentional 256 MiB audit RSS cap.
-Không nới ngưỡng RAM production chỉ để chạy tất cả tests chung một process.
-Lệnh dưới đây dùng cùng Python 3.11/runtime đã chuẩn bị, không Docker/network:
+Dùng runner `python -B tests/run_isolated.py --jobs 2` hoặc đoạn sau để chạy tuần tự với cùng Python 3.11:
 
 ```bash
 python -B -c "import pathlib,subprocess,sys; codes=[subprocess.call([sys.executable,'-B','-m','unittest','discover','-s','tests','-p',p.name,'-v']) for p in sorted(pathlib.Path('tests').glob('test_*.py'))]; sys.exit(int(any(codes)))"
 ```
-Native/Colab validation must be recorded on those environments, not inferred
-from a successful local unit-test run.
-
-The two decoded-route suites use stdlib fixtures and a mocked TShark child; no
-TensorFlow, NumPy or h5py is required for them. They verify adapter behavior, not
-upstream dissection correctness. A separately recorded tiny-PCAP smoke with a real
-local TShark binary complements those tests; it is not Edge-IIoTset validation.
-Linux RSS tests mock procfs; native sampling must be checked on the actual board.
+Ghi riêng kết quả kiểm thử native hoặc Colab trên môi trường tương ứng. Hai suite giải mã dùng fixture Python và tiến trình TShark giả lập để kiểm adapter. Dùng PCAP nhỏ và TShark thật để kiểm tra giải mã. Test RSS giả lập procfs, nên cần đo thêm trên máy đích để xác minh cơ chế lấy mẫu bộ nhớ.
 
 `test_demo_pipeline.py` checks the complete mapped-label demo with synthetic
 captures and tiny actual CPU optimization: complete source/mapping identity,

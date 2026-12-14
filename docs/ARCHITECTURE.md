@@ -1,6 +1,6 @@
-# Các phần của pipeline NIDS
+# Kiến trúc NIDS ML Pipeline
 
-Pipeline tách việc chuẩn bị dữ liệu, huấn luyện và đánh giá để mỗi kết quả truy được về đầu vào của nó.
+Pipeline tạo tensor từ capture, kiểm tra và chia dữ liệu, rồi dùng tensor để training hoặc inference. Catalog lưu nguồn dữ liệu và cách chia tập. Checkpoint lưu trọng số để đánh giá hoặc khởi tạo một job tương thích.
 
 ```mermaid
 flowchart LR

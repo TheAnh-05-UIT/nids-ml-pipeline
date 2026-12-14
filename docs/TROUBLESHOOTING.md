@@ -1,5 +1,7 @@
 # Xử lý lỗi NIDS
 
+Bắt đầu từ bước lỗi đầu tiên. Khi báo lỗi, ghi lại lệnh đã chạy, exit code, phiên bản Python và đường dẫn đến log. Dùng bảng sau để xác định cần kiểm tra môi trường, dữ liệu hay cấu hình.
+
 | Triệu chứng | Việc cần kiểm tra |
 |---|---|
 | `ModuleNotFoundError` hoặc không cài được TensorFlow | Kiểm tra Python 3.11 và dùng interpreter của `.venv`. Cài nhóm `cnn` như [Chạy nhanh](QUICKSTART.md) |

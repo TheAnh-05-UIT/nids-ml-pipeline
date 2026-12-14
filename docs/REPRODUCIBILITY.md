@@ -1,6 +1,6 @@
-# Điều kiện tái lập nghiên cứu
+# Tái lập nghiên cứu
 
-Để làm quen với source, bắt đầu bằng [demo CNN độc lập](QUICKSTART.md) hoặc [CNN hai vòng qua Docker](OPENSWARM_INTEGRATION.md). Các bài thử dùng dữ liệu tổng hợp. Thực nghiệm dưới đây cần tài nguyên riêng với đúng phiên bản và quyền truy cập.
+Bắt đầu với [demo CNN độc lập](QUICKSTART.md) hoặc [CNN hai round qua Docker](OPENSWARM_INTEGRATION.md) để kiểm tra môi trường. Cả hai dùng tensor tổng hợp. Muốn chạy lại thực nghiệm cần đúng phiên bản của các tài nguyên và có quyền sử dụng chúng.
 
 | Thành phần | Cấu hình đã dùng |
 |---|---|

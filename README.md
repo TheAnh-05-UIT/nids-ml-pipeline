@@ -1,6 +1,6 @@
 # NIDS ML Pipeline
 
-Hệ thống phát hiện xâm nhập mạng (NIDS) phân tích lưu lượng để nhận diện dấu hiệu bất thường. Đề tài tập trung vào tấn công từ chối dịch vụ phân tán (DDoS), trong đó nhiều nguồn đồng thời gửi lưu lượng làm quá tải dịch vụ. Mô hình CNN học các mẫu xuất hiện trong những nhóm gói tin liên tiếp. Kiến trúc dùng 2.241 tham số để khảo sát một phương án nhỏ gọn cho thiết bị biên. Mô hình trả về hai lớp **Normal** và **DDoS**.
+NIDS là hệ thống phát hiện xâm nhập mạng. Dự án dùng CNN nhỏ để nhận diện lưu lượng tấn công từ chối dịch vụ phân tán (DDoS) trong mạng IoT. Model có 2.241 tham số và trả về một trong hai nhãn **Normal** hoặc **DDoS** cho mỗi tensor đã tiền xử lý.
 
 ```mermaid
 flowchart LR
@@ -13,13 +13,11 @@ flowchart LR
   C --> Y["Normal / DDoS"]
 ```
 
-## Từ gói tin đến đầu vào CNN
+## PCAP trở thành đầu vào CNN như thế nào?
 
-PCAP là tệp ghi lại các gói tin đã thu. Luồng mạng (flow) gom các gói theo bộ 5 gồm IP nguồn, cổng nguồn, IP đích, cổng đích và giao thức. Pipeline sắp hai cặp IP/cổng theo thứ tự chuẩn để gộp hai chiều của cùng một kết nối.
+PCAP ghi lại các packet đã thu. Pipeline dùng **5-tuple** gồm hai địa chỉ IP, hai port và protocol để nhóm hai chiều của cùng kết nối thành flow. Với mỗi cửa sổ 10 giây, pipeline giữ tối đa 20 packet đầu của flow, chuẩn hóa 11 feature và thêm hàng 0 nếu thiếu packet. Kết quả là tensor `20 × 11 × 1`. [Quy tắc chia cửa sổ và ví dụ](docs/DATA_PREPROCESSING.md)
 
-Với đường tiền xử lý dữ liệu nghiên cứu, gói tin được xét theo thời điểm và thứ tự gốc. Cửa sổ lấy mốc từ gói đầu, giữ cả gói ở đúng mốc cộng 10 giây và mở cửa sổ mới khi thời điểm vượt mốc đó. Mỗi luồng trong cửa sổ lấy tối đa 20 gói đầu. Pipeline chuẩn hóa 11 đặc trưng rồi thêm hàng số 0 nếu thiếu gói. Kết quả là tensor `20 × 11 × 1`. [Quy trình và ví dụ](docs/DATA_PREPROCESSING.md)
-
-CNN dùng 64 bộ lọc `3 × 11` để đọc ba hàng gói liên tiếp, qua ReLU, Global Max Pooling và Flatten rồi đến Dense với một đầu ra sigmoid. Điểm từ 0,5 trở lên được phân loại DDoS. [Kiến trúc từng lớp và 11 đặc trưng](docs/CNN_MODEL.md)
+CNN dùng 64 kernel `3 × 11` để tìm dấu hiệu trong các nhóm ba packet liên tiếp. Model trả về điểm sigmoid, với điểm từ 0,5 trở lên được gán nhãn DDoS. [Các lớp của CNN và danh sách feature](docs/CNN_MODEL.md)
 
 ## Dữ liệu và các cách huấn luyện
 
@@ -61,7 +59,7 @@ nids-ml-pipeline/
 
 ## Kết quả tóm tắt
 
-F1 tóm tắt độ chính xác của cảnh báo và khả năng phát hiện tấn công. FPR là tỷ lệ lưu lượng bình thường bị gắn nhãn DDoS. Bảng dùng ngưỡng 0,5.
+F1 kết hợp Precision và Recall. FPR là tỷ lệ mẫu Normal bị dự đoán nhầm thành DDoS. Bảng dùng ngưỡng 0,5.
 
 | Phương pháp | F1 Validation | FPR Validation | F1 Final Test | FPR Final Test |
 |---|---:|---:|---:|---:|

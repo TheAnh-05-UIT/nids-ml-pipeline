@@ -1,51 +1,24 @@
-# Full eligible-pool training
+# Job training theo catalog
 
-The operator selected a four-family pilot on 2026-11-22: Edge-IIoTset DDoS TCP
-and ICMP; CICIoMT2024 MQTT Connect Flood and Publish Flood, together with Normal.
-The output remains binary **Normal / DDoS**. HTTP and UDP are missing; this is
-not all six requested families. Bootstrap requires `--allow-incomplete-families`
-to record this choice. A fresh job/model identity starts from new initial weights.
+Tài liệu này ghi lại cấu hình của một pilot với bốn loại tấn công. Dữ liệu gồm Edge-IIoTset TCP và ICMP, CICIoMT2024 MQTT Connect Flood và Publish Flood, cùng Normal. Model phân loại hai lớp. Bộ dữ liệu pilot thiếu HTTP và UDP, nên bootstrap ghi nhận lựa chọn đó qua `--allow-incomplete-families`. Mỗi job mới dùng định danh và trọng số khởi tạo mới.
 
-## Data and scheduling
+## Dữ liệu và lịch training
 
-`scripts/run_full_swarm.py plan` compiles small references from the completed
-mapped Edge catalog and MQTT temporal catalog, preserving each parent's splits
-and training-client assignments. It excludes non-DDoS attacks and all tensor
-patterns shared between the two parents. No held-out row moves into training.
+Lệnh `scripts/run_full_swarm.py plan` tạo tham chiếu gọn từ catalog Edge đã gán nhãn và catalog MQTT chia theo thời gian. Plan giữ cách chia tập và phân bổ cho client trong từng catalog. Script loại tấn công ngoài DDoS và tensor trùng giữa hai catalog. Các mẫu giữ riêng để đánh giá vẫn nằm ngoài Training.
 
-Each reference uses nine bytes; parent SQLite files and HDF5 are reused. A pass
-uses every eligible training sample exactly once on its assigned node. Enough
-rounds are generated to respect 4,096 samples/client/round without wrapping,
-padding or dropping a tail. Both labels appear each round; the smaller node can
-contribute fewer samples. FedAvg uses the actual counts. Shard order is seeded
-and rows shuffle inside each round. Each round need not contain every family.
+Mỗi tham chiếu dùng chín byte và trỏ về SQLite cùng HDF5 hiện có. Mỗi mẫu hợp lệ chỉ xuất hiện một lần trong một lượt qua tập dữ liệu, trên đúng client được giao. Plan chia đủ round để giữ giới hạn 4.096 mẫu trên mỗi client mỗi round và giữ cả phần dư. Mỗi round có cả hai nhãn. Weighted FedAvg dùng số mẫu thực tế của từng client. Shard được sắp theo seed và các hàng được xáo trộn trong round. Một round có thể chỉ chứa một phần các loại tấn công.
 
-This ML orchestration profile supports up to 4,096 rounds and ten passes.
-Legacy ML commands keep their two-round guards. The new controller supplies a
-validated schedule and dynamic receipt counts while reusing SWOP controller
-logic. SN, SL, User-TF and SWOP source/images are unchanged. There is no uncertain
-upload retry or automatic resume. Failures retain evidence for review.
+Profile này hỗ trợ tối đa 4.096 round và mười lượt qua tập dữ liệu. Các lệnh pilot cũ vẫn giới hạn hai round. Controller dùng lịch đã kiểm tra và số receipt theo cấu hình, đồng thời tái sử dụng logic SWOP. Khi trạng thái upload chưa rõ, kiểm tra log và trạng thái job trước khi xử lý. Runtime lưu lại evidence khi job lỗi. Việc chạy lại cần phiên mới.
 
-Validation runs after each complete pass. Test evaluation is separate, against
-a frozen checkpoint, with `--evaluate-test-approved`. Threshold defaults to 0.5;
-choose it without tuning on test. Input preflight may hash test files for input
-integrity; this does not evaluate the model or use test values for optimization.
+Validation chạy sau mỗi lượt hoàn chỉnh. Test là bước riêng với checkpoint đã cố định và cờ `--evaluate-test-approved`. Ngưỡng mặc định là 0.5. Có thể kiểm tra checksum file Test trong preflight để xác minh tính toàn vẹn. Việc chọn ngưỡng và tối ưu model dùng dữ liệu ngoài Test.
 
-Shared held-out rows are evaluated by client 0; local Edge rows by their original
-owner. `aggregate-evaluation` sums disjoint confusion matrices and sample-weighted
-loss for the same checkpoint, threshold, plan and split. It checks all local,
-global and family sample counts. Do not average F1 or count shared test twice.
+Client 0 đánh giá phần giữ riêng dùng chung. Mỗi client đánh giá các hàng Edge do mình quản lý. `aggregate-evaluation` cộng Confusion Matrix của các phần tách biệt và tính Loss theo số mẫu khi checkpoint, ngưỡng, plan và split trùng khớp. Lệnh kiểm tra số mẫu theo client, toàn tập và loại tấn công. Tính F1 từ Confusion Matrix tổng.
 
-Edge provenance remains `DATASET_PROVIDED_MAPPED`; MQTT remains the approved
-`DATASET_PROVIDED_SCENARIO`, a weak capture-level label which can include background
-traffic. Independent packet ground truth is not verified. Edge connection holdout
-and MQTT temporal holdout are different protocols; combined results do not prove
-unseen-capture generalization.
+Edge dùng nhãn `DATASET_PROVIDED_MAPPED`. MQTT dùng `DATASET_PROVIDED_SCENARIO`, tức nhãn theo kịch bản capture có thể bao gồm lưu lượng nền. Phạm vi đánh giá dựa trên nhãn từ nguồn và không có xác minh độc lập ở từng packet. Edge giữ riêng nhóm kết nối, còn MQTT giữ riêng theo thời gian. Muốn đánh giá khả năng áp dụng sang capture mới cần một thiết kế đánh giá riêng.
 
-## Next operator step on RPi5
+## Chuẩn bị plan trên máy có đủ catalog
 
-Commit/push the ML changes and pull on both boards first. Then run this only on
-RPi5, where both completed catalogs already exist:
+Đoạn Bash dưới đây là quy trình của pilot. Đặt `NIDS_REPO` thành đường dẫn tuyệt đối tới checkout trên máy có cả hai catalog hoàn chỉnh. Bước `git pull --ff-only` cập nhật checkout theo `origin/main`; chỉ dùng nếu đó là revision mà bạn muốn chuẩn bị. Kiểm tra quyền dùng Docker và điều kiện máy trước khi chạy.
 
 ```bash
 (
@@ -61,27 +34,13 @@ RPi5, where both completed catalogs already exist:
 )
 ```
 
-This prepares the **plan**, without training or starting SN/SL. It hashes both
-existing indexes, requires 6 GiB available RAM, reserves 1 GiB disk plus at most
-64 MiB for final files, and uses the pinned existing ARM64 TF image. The container
-has no network, a 3 GiB private tmpfs and a 4 GiB memory limit. Runtime files are
-pinned before/after compilation. The three final files are copied with SHA/fsync;
-the new private temporary SQLite is removed after success. Existing files/jobs
-are preserved. No PCAP export or completed catalog needs to run again.
+Bước này chỉ tạo plan. Script đối chiếu checksum của hai index, cần 6 GiB RAM khả dụng, dành 1 GiB đĩa và tối đa 64 MiB cho kết quả. Container dùng TensorFlow ARM64 image đã ghim, cách ly mạng, có tmpfs 3 GiB và giới hạn RAM 4 GiB. Script kiểm tra file runtime trước và sau khi tạo plan, chép ba file kết quả kèm SHA và fsync, rồi xóa SQLite tạm của lần chạy khi thành công.
 
-The command prints `evidence_directory`. Follow its `plan.log`; then require
-`exit-code.txt=0` and `PASS_COMPACT_FULL_PLAN_PERSISTED_SHA` in `publication.json`.
-The plan is in `evidence_directory/plan`. Its exact post-dedup node counts and
-source requirements determine native placement/bootstrap.
+Lệnh in `evidence_directory`. Đọc `plan.log`, xác nhận `exit-code.txt` chứa 0 và `publication.json` ghi `PASS_COMPACT_FULL_PLAN_PERSISTED_SHA`. Kiểm tra số mẫu sau deduplication và các nguồn cần có trong `evidence_directory/plan` trước khi đặt file lên mỗi máy hoặc bootstrap.
 
-Orange Pi has about 1.24 GB free in the latest snapshot. Do not duplicate a full
-catalog or all HDF5 there. Transfer its small plan reference file and manifest;
-identify missing source shards before transfer. A private RAM directory may hold
-missing training shards if capacity permits, keeping durable originals. RAM
-staging disappears on reboot. Require `inspect --client 1 --source SHA=PATH` in
-its actual runtime before training. Native placement/training has not run yet.
+Kiểm tra đĩa và RAM trên máy đích trước khi chuyển file. Nếu dung lượng hạn chế, chuyển manifest, file tham chiếu nhỏ và các shard còn thiếu. Có thể dùng tmpfs riêng khi đủ RAM và giữ bản gốc trên đĩa vì tmpfs mất khi khởi động lại. Trên môi trường đích, xác minh `inspect --client 1 --source SHA=PATH` trước khi training.
 
-## Remaining CLI steps after placement
+## Các lệnh sau khi chuẩn bị dữ liệu
 
 ```bash
 python3 -B scripts/run_full_swarm.py inspect --help
@@ -93,10 +52,6 @@ python3 -B scripts/run_full_swarm.py evaluate --help
 python3 -B scripts/run_full_swarm.py aggregate-evaluation --help
 ```
 
-Network roles default to dry-run and require `--execute-approved`. Use fresh
-endpoints/SN epoch and the new bootstrap. `verify` independently replays every
-weighted mean, binds each round to its exact reference segment, checks completion
-barriers and chains the final checkpoint to the final global tensor digest.
+Các vai trò dùng mạng mặc định chạy dry-run. Cần `--execute-approved` để chạy thực tế. Dùng endpoint, SN epoch và bootstrap của phiên mới. `verify` tính lại Weighted FedAvg ở từng round, kiểm tra đoạn tham chiếu mẫu, điểm đồng bộ và checksum tensor của checkpoint cuối.
 
-Local verification uses tiny synthetic fixtures and a 12-round loopback run
-(three complete passes). It is not ARM64 or real-dataset training evidence.
+Kiểm chứng local của profile này dùng fixture tổng hợp và TCP loopback 12 round qua ba lượt dữ liệu. Xem [kết quả nghiên cứu](../../../../../docs/RESEARCH_RESULTS.md) để biết phạm vi thực nghiệm EC2 ARM64.

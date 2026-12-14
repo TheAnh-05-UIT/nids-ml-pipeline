@@ -1,7 +1,5 @@
-# Thiết kế thí nghiệm
+# Cấu hình thực nghiệm
 
-Chỉ lưu kế hoạch và cấu hình nhỏ có thể tái lập, tham chiếu dataset version,
-split ID, preprocessing ID và run IDs. Chưa có thí nghiệm được thực hiện.
+Thư mục này dành cho kế hoạch và cấu hình nhỏ có thể lưu cùng source code. Ghi phiên bản Dataset, split ID, preprocessing ID và run ID để truy lại đầu vào.
 
-Outputs thật đặt trong artifacts/runs, không copy dataset/model vào thư mục này
-hoặc thư mục task. Không thêm bảng scores giả để minh họa kết quả.
+Lưu kết quả thực thi dưới [`artifacts/`](../artifacts/README.md). Xem [kết quả nghiên cứu](../docs/RESEARCH_RESULTS.md) để biết các thực nghiệm đã báo cáo.

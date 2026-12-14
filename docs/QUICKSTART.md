@@ -1,10 +1,10 @@
-# Chạy CNN với dữ liệu tổng hợp
+# Chạy thử CNN với dữ liệu tổng hợp
 
-Bạn cần Git, Python 3.11 và kết nối để cài các gói trong nhóm `cnn` của [pyproject.toml](../pyproject.toml). Bài thử dùng TensorFlow CPU, Keras, NumPy và h5py. Trên máy đã chuẩn bị sẵn gói, có thể cài từ kho gói được cấp quyền. Chuẩn bị tối thiểu 1536 MiB đĩa trống cho phần tạo dữ liệu mẫu. Demo tạo 48 tensor tổng hợp và huấn luyện một epoch.
+Chuẩn bị Git, Python 3.11 và quyền cài các gói `cnn` trong [pyproject.toml](../pyproject.toml). Bài thử dùng TensorFlow CPU, Keras, NumPy và h5py. Cần ít nhất 1536 MiB đĩa trống cho bước tạo dữ liệu mẫu. Launcher tạo 48 tensor tổng hợp, sau đó training một epoch.
 
 ## Windows PowerShell
 
-Mở PowerShell tại thư mục muốn tải mã và chạy:
+Mở PowerShell tại thư mục muốn tải mã. Các lệnh tạo môi trường `.venv` trong repository và ghi kết quả vào `artifacts/runs/`.
 
 ```powershell
 git clone https://github.com/TheAnh-05-UIT/nids-ml-pipeline.git

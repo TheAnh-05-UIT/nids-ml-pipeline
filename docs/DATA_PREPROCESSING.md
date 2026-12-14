@@ -1,12 +1,12 @@
-# Tiền xử lý dữ liệu mạng
+# Từ PCAP đến tensor
 
-Demo trong [Quickstart](QUICKSTART.md) dùng dữ liệu tổng hợp. Quy trình dưới đây dành cho **dữ liệu thật được cấp quyền**, cần PCAP đúng phiên bản, cấu hình gán nhãn, TShark xác minh được bằng SHA-256, đủ tài nguyên và Python 3.11. Bước ghi HDF5 cần NumPy và h5py từ nhóm phụ thuộc `hdf5` hoặc `cnn`.
+Bắt đầu với PCAP và thông tin gán nhãn của nguồn. Pipeline giải mã packet, xây dựng flow, chuẩn hóa feature rồi ghi tensor HDF5. Để chạy các lệnh dưới đây, cần quyền sử dụng dữ liệu, TShark có SHA-256 đã xác minh, Python 3.11 và nhóm phụ thuộc `hdf5` hoặc `cnn`. Dùng [Quickstart](QUICKSTART.md) nếu muốn thử với dữ liệu tổng hợp.
 
 | Giai đoạn | Đầu vào và cách xử lý | Đầu ra và nơi đọc mã |
 |---|---|---|
 | Giải mã | TShark đọc PCAP, trích xuất thời gian, địa chỉ, giao thức và trường vận chuyển | Metadata gói tin. [Bộ giải mã](../src/nids_ml/pcap/decoder.py) |
 | Gán nhãn | Edge-IIoTset đối chiếu cặp PCAP/CSV theo nội dung và thời gian. MQTT dùng nhãn theo bản ghi và kịch bản đã khai trong policy | Nhãn có nguồn gốc và trạng thái đối chiếu. [Alignment](../src/nids_ml/cli/full_alignment.py) · [Policy MQTT](../src/nids_ml/labeling/scenario.py) |
-| Tạo luồng và cửa sổ | Chuẩn hóa bộ 5 hai chiều, xét thời gian cùng thứ tự gốc, lấy tối đa 20 gói mỗi luồng trong cửa sổ | Metadata luồng và 11 đặc trưng. [Mapped flows](../src/nids_ml/flows/mapped.py) · [Đặc trưng](../src/nids_ml/flows/features.py) |
+| Tạo luồng và cửa sổ | Chuẩn hóa 5-tuple hai chiều, xét thời gian cùng thứ tự gốc, lấy tối đa 20 gói mỗi luồng trong cửa sổ | Metadata luồng và 11 đặc trưng. [Mapped flows](../src/nids_ml/flows/mapped.py) · [Đặc trưng](../src/nids_ml/flows/features.py) |
 | Tạo tensor | Chuẩn hóa cột theo mẫu số cố định, thêm hàng 0 nếu thiếu | Tensor float32 `20 × 11 × 1`, ghi HDF5 và manifest. [Lưu trữ](../src/nids_ml/storage/shards.py) |
 | Lập catalog | Kiểm tra checksum, nhãn và trùng lặp. Chia tập và phân bổ nhóm kết nối theo quy tắc nghiên cứu | Catalog chỉ mục và thông tin phân chia. [Catalog](../src/nids_ml/data/catalog.py) |
 
@@ -53,4 +53,6 @@ python -B scripts/run_flows.py scenario-inspect --policy "$POLICY" --policy-sha2
 
 ## Chia tập và tránh rò rỉ
 
-Xác minh manifest và số lượng mẫu ở mỗi bước. Các tensor trùng hoặc nhãn mâu thuẫn có thể làm sai lệch đánh giá. Giữ các mẫu cùng nhóm kết nối trong cùng một tập để tránh tình huống mô hình học một phần kết nối và được đánh giá bằng phần còn lại. Với Swarm, nhóm dùng để huấn luyện chỉ giao cho một client. Cân bằng và lên lịch chỉ dùng Training. Validation và Final Test được giữ theo cấu hình đã công bố. Hai cách phân bổ IID và Non-IID dùng cùng tập Training tổng thể trong nghiên cứu cuối. Xem [tái lập nghiên cứu](REPRODUCIBILITY.md) để biết đầu vào cần chuẩn bị riêng.
+Kiểm tra manifest và số mẫu sau mỗi bước. Deduplication và kiểm tra nhãn giúp tránh việc đánh giá lặp trên tensor trùng hoặc có nhãn mâu thuẫn. Các mẫu cùng nhóm kết nối nằm trong một tập để tránh data leakage giữa Train, Validation và Final Test.
+
+Trong Swarm, mỗi nhóm Training thuộc một client. IID và Non-IID dùng chung tập Training tổng thể nhưng khác cách phân bổ. Source-aware scheduling xác định mẫu mỗi client dùng theo nguồn dữ liệu và loại lưu lượng trong từng round. Bước cân bằng và lên lịch chỉ áp dụng trên Training. Xem [tái lập nghiên cứu](REPRODUCIBILITY.md) để chuẩn bị catalog và lịch đã cố định.

@@ -1,6 +1,6 @@
-# CNN đọc lưu lượng mạng như thế nào?
+# CNN phân loại flow
 
-Profile `flow-cnn-n20-t10` nhận tensor float32 `20 × 11 × 1`. Một hàng biểu diễn một gói tin trong luồng, một cột biểu diễn một đặc trưng và chiều cuối là kênh đầu vào. Các hàng thiếu được điền số 0 sau khi chuẩn hóa. Mô hình dự đoán Normal (0) hoặc DDoS (1).
+Profile `flow-cnn-n20-t10` nhận tensor float32 `20 × 11 × 1`. Mỗi hàng ứng với một packet và mỗi cột ứng với một feature. Chiều cuối là kênh đầu vào của CNN. Nếu flow có ít hơn 20 packet, pipeline thêm các hàng 0 sau khi chuẩn hóa. Model phân loại Normal (0) hoặc DDoS (1).
 
 ```mermaid
 flowchart LR

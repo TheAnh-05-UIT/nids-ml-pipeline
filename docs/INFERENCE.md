@@ -1,6 +1,6 @@
-# Suy luận từ checkpoint
+# Inference từ checkpoint
 
-Huấn luyện cập nhật trọng số bằng dữ liệu có nhãn. Suy luận dùng trọng số đã lưu để tính điểm cho đầu vào mới. CNN nhận tensor float32 `(batch, 20, 11, 1)` có thứ tự cột và cách chuẩn hóa khớp với cấu hình lúc huấn luyện.
+Inference nạp trọng số đã lưu để tính điểm cho từng flow. CNN nhận batch float32 có shape `(batch, 20, 11, 1)`. Thứ tự feature và cách chuẩn hóa phải khớp với cấu hình training để các điểm dự đoán có ý nghĩa.
 
 Ví dụ dưới đây dùng checkpoint từ lệnh `sanity` trong [Chạy nhanh](QUICKSTART.md). Chọn thư mục có `manifest.json` và `weights.bin`, hậu tố `-cnn`. Từ root NIDS với Bash:
 
@@ -24,4 +24,4 @@ PY
 
 Mỗi dòng là điểm sigmoid và nhãn ứng với một tensor. Với PowerShell, dùng `.\.venv\Scripts\python.exe` và có thể lưu đoạn Python trong một tệp bên ngoài repo rồi truyền thư mục checkpoint làm đối số duy nhất. Checkpoint đầu ra của `run_demo.py train` dùng `checkpoint.json` và loader trong [training/demo.py](../src/nids_ml/training/demo.py). Checkpoint IUTFW dùng định dạng [trao đổi trọng số](../src/nids_ml/adapters/swarm/contract.py).
 
-Muốn dự đoán trên PCAP, tạo tensor trước theo [tiền xử lý](DATA_PREPROCESSING.md). Ví dụ này đoán nhãn trên tensor đã chuẩn bị, trong phạm vi xử lý ngoại tuyến.
+Để dự đoán từ PCAP, tạo tensor trước theo [tiền xử lý](DATA_PREPROCESSING.md). Hướng dẫn này áp dụng cho inference offline từ tensor đã chuẩn bị.

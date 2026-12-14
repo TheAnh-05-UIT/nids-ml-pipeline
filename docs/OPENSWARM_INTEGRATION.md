@@ -1,6 +1,6 @@
-# Chạy CNN với OpenSwarm
+# Tích hợp CNN với OpenSwarm
 
-NIDS chuẩn bị dữ liệu, CNN và adapter phía client. OpenSwarm điều phối vòng qua SN và SWOP, còn SL leader tổng hợp trọng số theo số mẫu. Mỗi client dùng phần dữ liệu của mình.
+NIDS chuẩn bị tensor, training CNN và gửi local weights qua adapter. Mỗi client giữ phần dữ liệu của mình. SWOP điều phối training round, còn SL leader dùng Weighted FedAvg để tạo global weights theo số mẫu mỗi client đã sử dụng.
 
 | Cách chạy | Mục đích | Cần cung cấp |
 |---|---|---|
@@ -10,7 +10,7 @@ NIDS chuẩn bị dữ liệu, CNN và adapter phía client. OpenSwarm điều p
 
 ## Một máy qua Docker
 
-Clone hai repo vào hai thư mục cùng cấp `openswarm/` và `nids-ml-pipeline/`. Tạo `.venv` trong NIDS và cài `.[cnn]` theo [Chạy nhanh](QUICKSTART.md). Trên Windows AMD64, Docker Desktop phải chạy Linux containers ARM64 qua giả lập. Chạy từ **root OpenSwarm**. Chọn ổ có ít nhất 1536 MiB trống cho thư mục kết quả. Nếu thiếu OCI image và được quyền tải, dùng `--pull-missing`. Bỏ cờ này khi images đã được nạp.
+Clone hai repository vào hai thư mục cùng cấp `openswarm/` và `nids-ml-pipeline/`. Tạo `.venv` trong NIDS và cài `.[cnn]` theo [Chạy nhanh](QUICKSTART.md). Trên Windows AMD64, Docker Desktop phải chạy Linux containers ARM64 qua giả lập. Chạy từ **root OpenSwarm**. Chọn ổ có ít nhất 1536 MiB trống cho thư mục kết quả. Nếu thiếu OCI image và được quyền tải, dùng `--pull-missing`. Bỏ cờ này khi images đã được nạp.
 
 PowerShell:
 
@@ -80,4 +80,4 @@ docker compose --file "$HOST_COMPOSE" config --quiet
 3. Bắt đầu SN trên A, xác nhận phiên mới và hai SL thuộc cùng job, epoch và mô hình. Khởi động controller và client theo trình tự của bộ triển khai CNN đi kèm.
 4. Sau mỗi vòng đối chiếu số mẫu, ACK, biên nhận và chuỗi checkpoint. Thu kết quả từ cả hai máy, tính lại Weighted FedAvg và dừng đúng job bằng công cụ đi kèm bộ triển khai.
 
-Thực nghiệm hai máy sử dụng EC2 ARM64. Xem [điều kiện tái lập](REPRODUCIBILITY.md) để biết vì sao triển khai nghiên cứu cần thêm tài nguyên ngoài hai bản clone.
+Thực nghiệm hai máy dùng EC2 ARM64. Xem [điều kiện tái lập](REPRODUCIBILITY.md) để biết danh sách dữ liệu, checkpoint và bộ runtime cần chuẩn bị.

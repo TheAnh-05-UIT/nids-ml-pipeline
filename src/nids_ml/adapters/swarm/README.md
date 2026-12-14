@@ -1,6 +1,8 @@
-# CNN Swarm adapter
+# Adapter CNN cho OpenSwarm
 
-## Catalog-bound batch jobs / Job NIDS theo batch
+Hướng dẫn này dành cho developer cần đọc định dạng hoặc vận hành job theo batch. Nếu muốn chạy hai round với dữ liệu tổng hợp, bắt đầu từ [hướng dẫn tích hợp](../../../../docs/OPENSWARM_INTEGRATION.md). Các cấu hình theo batch và pilot có định danh khác nhau.
+
+## Job theo batch dựa trên catalog
 
 `run_batch_swarm.py` là entrypoint riêng; các phần bên dưới về `run_swarm.py` giữ
 cho pilot cũ. Không trộn bootstrap, config hoặc session của hai loại job.

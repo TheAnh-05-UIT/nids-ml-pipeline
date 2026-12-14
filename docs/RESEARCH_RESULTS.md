@@ -1,6 +1,6 @@
 # Kết quả nghiên cứu
 
-Thực nghiệm dùng hai EC2 ARM64 và năm phương pháp cùng một checkpoint khởi tạo. Từ 5.529.175 tensor ứng viên, kiểm soát chất lượng giữ lại 3.065.226 tensor. Tập huấn luyện có 2.243.593 mẫu trước cân bằng và 731.800 mẫu sau cân bằng. Validation có 439.491 mẫu, Final Test có 382.142 mẫu. Ngưỡng phân loại là 0,5.
+Năm phương pháp dùng chung checkpoint khởi tạo trên hai EC2 ARM64. Kiểm soát chất lượng giữ lại 3.065.226 trong số 5.529.175 tensor ứng viên. Training có 2.243.593 mẫu trước cân bằng và 731.800 mẫu sau cân bằng. Validation có 439.491 mẫu, Final Test có 382.142 mẫu. Ngưỡng phân loại là 0,5.
 
 ## Cách đọc chỉ số
 
@@ -53,7 +53,7 @@ Accuracy phụ thuộc tỷ lệ các lớp. F1 tóm tắt phát hiện và đ�
 | Swarm IID | 48256 | 17 | 5239 | 328630 |
 | Swarm Non-IID | 48256 | 17 | 7740 | 326129 |
 
-## Recall theo họ trên Validation
+## Recall theo loại tấn công trên Validation
 
 | Họ tấn công | Số mẫu | Centralized Learning | Local Learning A | Local Learning B | Swarm IID | Swarm Non-IID |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -63,7 +63,7 @@ Accuracy phụ thuộc tỷ lệ các lớp. F1 tóm tắt phát hiện và đ�
 | MQTT Connect Flood | 198823 | 97.3685% | 96.1876% | 95.9150% | 96.0714% | 96.0462% |
 | MQTT Publish Flood | 6290 | 97.3927% | 94.7218% | 94.0064% | 93.9428% | 93.5135% |
 
-## Recall theo họ trên Final Test
+## Recall theo loại tấn công trên Final Test
 
 | Họ tấn công | Số mẫu | Centralized Learning | Local Learning A | Local Learning B | Swarm IID | Swarm Non-IID |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -90,11 +90,11 @@ Accuracy phụ thuộc tỷ lệ các lớp. F1 tóm tắt phát hiện và đ�
 | Swarm IID | 296.91 | 329.74 | 821.23 | 25.55 | 14954.58 |
 | Swarm Non-IID | 323.56 | 338.32 | 904.67 | 25.62 | 14917.82 |
 
-Baseline đo thời gian thực của bước fit. Swarm đo từ lúc controller bắt đầu đến khi kết quả được ghi bền vững. CPU time của Swarm là tổng CPU time của hai client trong bước fit. RSS là đỉnh lớn hơn giữa hai tiến trình client. Throughput đo trên tensor đã tiền xử lý. Bộ đếm HTTP body ghi 3.232.000 byte gửi và 97.996.300 byte nhận cho Swarm IID, 3.232.000 byte gửi và 123.022.290 byte nhận cho Swarm Non-IID. Mỗi mô hình chứa 8.964 byte trọng số float32.
+Thời gian baseline đo riêng bước fit. Thời gian Swarm tính từ lúc controller bắt đầu đến khi kết quả được ghi bền vững. CPU time của Swarm cộng thời gian CPU của hai client trong bước fit. Peak RSS là mức RAM thường trú lớn nhất trong hai tiến trình client. Throughput tính theo tensor đã tiền xử lý mỗi giây. Bộ đếm HTTP body ghi 3.232.000 byte gửi và 97.996.300 byte nhận cho Swarm IID, 3.232.000 byte gửi và 123.022.290 byte nhận cho Swarm Non-IID. Mỗi mô hình chứa 8.964 byte trọng số float32.
 
 ## Kiểm chứng hệ thống phân tán
 
-Mỗi chế độ hoàn thành 108 vòng, 216 lượt đóng góp, 216 ACK và 216 biên nhận hoàn thành. Replay độc lập trên 216 vòng có sai số tuyệt đối tối đa 0,0. Checkpoint cuối của hai client có cùng checksum trong từng chế độ. Kiểm chứng native đạt 9/9 tình huống lỗi đã định trước.
+Mỗi chế độ hoàn thành 108 vòng, 216 lượt đóng góp, 216 ACK và 216 biên nhận hoàn thành. Tính lại Weighted FedAvg trên 216 vòng cho sai số tuyệt đối tối đa 0,0. Checkpoint cuối của hai client có cùng checksum trong từng chế độ. Kiểm chứng native đạt 9/9 tình huống lỗi đã định trước.
 
 ## Nhận xét
 

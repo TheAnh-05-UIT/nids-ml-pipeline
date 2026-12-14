@@ -1,4 +1,6 @@
-# Huấn luyện CNN
+# Training CNN
+
+Chọn cách training theo vị trí dữ liệu và cách cập nhật model. Centralized Learning và Local Learning tạo từng model độc lập. Với Swarm Learning, các client cập nhật model chung sau mỗi training round.
 
 | Cách huấn luyện | Cách dữ liệu và mô hình được sử dụng |
 |---|---|
@@ -30,6 +32,4 @@ Lệnh `inspect` đọc thông tin bộ dữ liệu. Mỗi lệnh `train` tạo 
 
 ## Kiểm thử
 
-Từ root NIDS chạy `python -B tests/run_isolated.py --jobs 2`. Runner tách mỗi module sang tiến trình riêng vì TensorFlow có thể giữ RAM, ảnh hưởng đến kiểm tra giới hạn bộ nhớ của các test mapping.
-
-Các test cần SDK yêu cầu package SN, SL, SWOP và User-TF đã được cấp quyền trên `PYTHONPATH`. Những test nhận đường dẫn riêng dùng `NIDS_SL_SOURCE` và `NIDS_SWOP_SOURCE`. Fixture TCP 12 vòng tìm bốn thư mục cùng cấp với checkout NIDS gồm `independent-sn`, `independent-sl`, `independent-swop` và `independent-user-tf`. Đặt `NIDS_SERVICE_PYTHON` thành đường dẫn tuyệt đối tới Python có FastAPI, Uvicorn và HTTPX. Chạy fixture riêng bằng `python -B tests/run_isolated.py --pattern test_full_swarm.py`. [Hướng dẫn test](../tests/README.md)
+Xem [cách chạy test theo module và chuẩn bị SDK cho fixture 12 round](../tests/README.md).
