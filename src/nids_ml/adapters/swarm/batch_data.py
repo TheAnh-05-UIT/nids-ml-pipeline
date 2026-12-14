@@ -17,6 +17,7 @@ MAX_ROUND_SAMPLES = 4096
 
 
 class CatalogTemplate(CNNTemplate):
+    """Include catalog identity in the CNN exchange descriptor so peers agree on the same dataset contract."""
     def __init__(self, catalog_id):
         require(isinstance(catalog_id,str) and re.fullmatch(r'sha256:[a-f0-9]{64}',catalog_id), 'CATALOG_ID')
         self.catalog_id = catalog_id
@@ -30,6 +31,7 @@ class RoundReader(PartitionReader):
     """Use SQL membership before epoch shuffling; held-out folds remain unchanged.
     Lọc subset bằng SQL trước shuffle; không dùng nhãn để chọn mẫu hoặc sửa split.
     """
+
     def __init__(self, directory, workspace, client, round_id, cap=4096, **kwargs):
         self._validate_round(client, round_id, cap)
         super().__init__(directory, workspace, **kwargs)
@@ -38,7 +40,7 @@ class RoundReader(PartitionReader):
 
     @classmethod
     def from_verified(cls, verified, client, round_id, cap=4096):
-        """Create a round selection over an audited, process-local catalog."""
+        """Reuse a verified reader for a new round while rebinding the client and sample cap."""
         cls._validate_round(client, round_id, cap)
         require(type(verified) is PartitionReader, 'ROUND_REQUIRES_VERIFIED_PARTITION')
         view = cls.__new__(cls)
@@ -54,11 +56,13 @@ class RoundReader(PartitionReader):
         return view
 
     def _check_reused_index(self):
+        """Detect changes to the index after the original reader was verified."""
         if self._reused_catalog:
             require(file_signature(regular_file(self.index)) == self.signature,
                     'CATALOG_CHANGED_AFTER_VERIFICATION')
 
     def _check_reused_files(self):
+        """Check cached source file identities before trusting a reused reader."""
         self._check_reused_index()
         if self.manifest['format'] == MEMBER_FORMAT:
             self.verify_pair_member_manifest(self.manifest)
@@ -81,11 +85,13 @@ class RoundReader(PartitionReader):
                 and round_id in (1,2) and type(cap) is int and 2<=cap<=4096, 'ROUND_SUBSET_CONFIG')
 
     def _select_round(self, client, round_id, cap):
+        """Select the deterministic, bounded training membership for this client and round."""
         self.client, self.round_id, self.cap = client, round_id, cap
         self.pool = sum(self.manifest['client_counts'][str(client)]['train'].values())
         self.size = min(cap,self.pool)
         self.offset = ((round_id-1)*self.size)%self.pool
         where,args = self.selection('train',client)
+
         with readonly(self.index) as db:
             self.subset_counts = {str(y):n for y,n in db.execute(
                 'SELECT y,count(*) FROM samples WHERE '+where+' GROUP BY y',args)}
@@ -93,6 +99,7 @@ class RoundReader(PartitionReader):
                 'ROUND_SUBSET_MUST_HAVE_BOTH_CLASSES')
 
     def selection(self, split, client):
+        """Expose only the current round's training selection and permitted evaluation rows."""
         where,args = super().selection(split,client)
         if split!='train':
             return where,args
@@ -119,6 +126,7 @@ class RoundReader(PartitionReader):
             return [row[0] for row in db.execute('SELECT id FROM samples WHERE '+where+' ORDER BY id',args)]
 
     def report(self):
+        """Report the selected subset and its identity for later replay."""
         ids=self.selected_ids()
         digest=hashlib.sha256(','.join(map(str,ids)).encode()).hexdigest()
         return dict(policy=SUBSET_POLICY, catalog_id=self.manifest['catalog_id'],client=self.client,

@@ -16,6 +16,7 @@ RULE = 'MAX_F1_WITH_FPR_CAP_TIE_HIGHER_THRESHOLD'
 
 
 def validate_threshold(value):
+    """Require a finite decision threshold in the admitted probability range."""
     require(type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 1,
             'THRESHOLD_MUST_BE_FINITE_0_TO_1')
     return float(value)
@@ -25,6 +26,7 @@ class ThresholdSweep:
     """Count all 1,001 operating points with O(grid size) memory, not O(dataset size).
     Histogram cố định cho grid 0..1 bước 0,001; không giữ toàn bộ predictions trong RAM.
     """
+
     def __init__(self, max_fpr=.01):
         import numpy as np
         self.max_fpr = validate_threshold(max_fpr)
@@ -34,6 +36,7 @@ class ThresholdSweep:
         self.negative = np.zeros(1001, dtype='int64')
 
     def update(self, y, probability):
+        """Accumulate class-specific score counts for the validation threshold sweep."""
         np = self.np
         y, p = np.asarray(y).reshape(-1), np.asarray(probability).reshape(-1)
         require(y.dtype.kind in 'biuf' and p.dtype.kind in 'iuf' and 1 <= len(y) <= 128
@@ -44,16 +47,19 @@ class ThresholdSweep:
         self.negative += np.bincount(indices[y == 0], minlength=1001)
 
     def candidates(self):
+        """Compute threshold candidates with binary confusion counts from the collected scores."""
         np = self.np
         positives, negatives = int(self.positive.sum()), int(self.negative.sum())
         require(positives > 0 and negatives > 0, 'CALIBRATION_REQUIRES_BOTH_CLASSES')
         tp = np.cumsum(self.positive[::-1])[::-1]
         fp = np.cumsum(self.negative[::-1])[::-1]
+
         return [dict(index=i, threshold=i / 1000,
                      tn=negatives - int(fp[i]), fp=int(fp[i]),
                      fn=positives - int(tp[i]), tp=int(tp[i])) for i in range(1001)]
 
     def select(self):
+        """Select a validation threshold under the configured false-positive constraint and deterministic tie breaks."""
         candidates = self.candidates()
         limit = Fraction(str(self.max_fpr))
         feasible = [c for c in candidates if Fraction(c['fp'], c['tn'] + c['fp']) <= limit]
@@ -62,12 +68,14 @@ class ThresholdSweep:
             return Fraction(2 * c['tp'], 2 * c['tp'] + c['fp'] + c['fn'])
         chosen = max(feasible, key=lambda c: (score(c), c['index']))
         baseline = candidates[500]
+
         return chosen, dict(baseline_counts=baseline, selected_counts=chosen,
             improves_baseline_f1=score(chosen) > score(baseline),
             baseline_meets_fpr_cap=Fraction(baseline['fp'], baseline['tn'] + baseline['fp']) <= limit)
 
 
 def checkpoint_binding(directory, catalog_id):
+    """Bind a threshold artifact to the checkpoint digest and catalog identity."""
     from nids_ml.training.batched import model_identity, model_description
     directory = Path(directory)
     require(not (directory / 'FAILED.json').exists(), 'FAILED_CHECKPOINT')
@@ -92,6 +100,7 @@ def artifact_digest(value):
 
 
 def load_threshold(path, expected_binding):
+    """Verify that a frozen threshold artifact belongs to the supplied checkpoint and catalog."""
     path = regular_file(path)
     require(not (path.parent / 'FAILED.json').exists(), 'FAILED_THRESHOLD_ARTIFACT')
     require(path.stat().st_size <= 16384, 'THRESHOLD_ARTIFACT_SIZE')
@@ -127,12 +136,14 @@ def load_threshold(path, expected_binding):
 
 
 def _frozen(checkpoint, catalog, workspace, sources, target, budget, client, split):
+    """Restore a checkpoint bound to the requested catalog and preflight the permitted evaluation split."""
     from nids_ml.storage.partitioned import PartitionReader
     from nids_ml.training.batched import restore_checkpoint
     reader = PartitionReader(catalog, workspace, sources=sources, scratch=target, budget=budget)
     binding = checkpoint_binding(checkpoint, reader.manifest['catalog_id'])
     reader.preflight(split, client)
     trainer, _ = restore_checkpoint(checkpoint, expected_catalog_id=binding['catalog_id'])
+
     return reader, trainer, binding
 
 
@@ -145,11 +156,13 @@ def _unchanged(trainer, checkpoint, binding):
 
 def calibrate_checkpoint(checkpoint, catalog, workspace, output, *, client=None, batch_size=64,
                          max_fpr=.01, sources=None):
+    """Select and record an operating threshold from validation data for a frozen checkpoint."""
     from nids_ml.training.batched import TrainingLimits, evaluate
     require(type(batch_size) is int and 1 <= batch_size <= 128, 'BATCH_SIZE_1_TO_128')
     sweep = ThresholdSweep(max_fpr)
     target, _ = new_output(output, workspace)
     budget = Budget(target, TrainingLimits())
+
     try:
         reader, trainer, binding = _frozen(checkpoint, catalog, workspace, sources, target, budget, client, 'validation')
         seen = 0
@@ -191,6 +204,7 @@ def calibrate_checkpoint(checkpoint, catalog, workspace, output, *, client=None,
 def evaluate_checkpoint(checkpoint, catalog, workspace, output, *, split='validation', client=None,
                         batch_size=64, threshold=.5, threshold_artifact=None, sources=None,
                         evaluate_test_approved=False):
+    """Measure a frozen checkpoint on the admitted split using the requested fixed threshold or verified artifact."""
     from nids_ml.training.batched import TrainingLimits, evaluate
     from nids_ml.storage.partitioned import PartitionReader
     require(split in ('validation', 'test') and type(evaluate_test_approved) is bool,
@@ -208,6 +222,7 @@ def evaluate_checkpoint(checkpoint, catalog, workspace, output, *, split='valida
         threshold = decision['threshold']
     target, _ = new_output(output, workspace)
     budget = Budget(target, TrainingLimits())
+
     try:
         reader, trainer, binding_after = _frozen(checkpoint, catalog, workspace, sources, target, budget, client, split)
         require(binding == binding_after, 'CHECKPOINT_CHANGED_BEFORE_EVALUATION')

@@ -21,7 +21,8 @@ def make_policy(eda,semantic):
                               ('diagnostic_v1','Chỉ đối chứng/ablation; không là kết quả production đáng tin')):
         entries=[]
         for name,_,_,rule,group in DEFINITIONS:
-            c=cols[name];counts=semantic['columns'][name]['kinds']
+            c=cols[name]
+            counts=semantic['columns'][name]['kinds']
             violations=sum(v['count'] for k,v in counts.items() if k in BAD)
             present_classes={label for kind,values in counts.items() if kind not in ('raw_zero','raw_zero_decimal','blank','missing_token')
                              for label,count in values['by_class'].items() if count}
@@ -53,6 +54,7 @@ def make_policy(eda,semantic):
             'Exporter semantics/capture lineage phải được xác minh; không sửa lỗi căn cứ chỉ trên class label',
             'Frozen evaluation boundary; no duplicate/group leakage; không claim unseen-capture khi thiếu group metadata'],
                          'features':entries})
+
     return {'schema_version':'1.0.0','status':'PROPOSED_NOT_APPLIED','dataset_sha256':eda['input']['sha256'],
             'forbidden_labels':list(LABELS),'raw_feature_order':eda['raw_feature_columns'],
             'policies':policies,'applied_to_data':False}
@@ -60,9 +62,13 @@ def make_policy(eda,semantic):
 
 def validate_policy(policy,schema,expected_features):
     validate_schema(policy,schema)
-    if policy['forbidden_labels']!=list(LABELS):raise ValueError('Both label columns must be forbidden')
+    if policy['forbidden_labels']!=list(LABELS):
+        raise ValueError('Both label columns must be forbidden')
     if policy['raw_feature_order']!=list(expected_features) or set(expected_features)&set(LABELS):
         raise ValueError('Feature/label/schema mismatch')
-    if {p['id'] for p in policy['policies']}!={'strict_v1','extended_v1','diagnostic_v1'}:raise ValueError('Policy IDs must be unique')
+    if {p['id'] for p in policy['policies']}!={'strict_v1','extended_v1','diagnostic_v1'}:
+        raise ValueError('Policy IDs must be unique')
+
     for item in policy['policies']:
-        if [f['name'] for f in item['features']]!=list(expected_features):raise ValueError('Policy must cover every feature exactly once in source order')
+        if [f['name'] for f in item['features']]!=list(expected_features):
+            raise ValueError('Policy must cover every feature exactly once in source order')

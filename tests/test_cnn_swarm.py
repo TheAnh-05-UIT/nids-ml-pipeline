@@ -42,6 +42,7 @@ def edit_header(raw,edit,blobs=None):
 
 
 class CNNContractTests(unittest.TestCase):
+    """Test CNN artifact identity, receipt delivery, and job validation."""
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix='cnn-swarm-unit-',dir=ROOT/'artifacts/runs')
         self.directory=Path(self.tmp.name);self.raw=encode_weights(weights())
@@ -227,6 +228,7 @@ class CNNContractTests(unittest.TestCase):
 
 @unittest.skipUnless(SL_AVAILABLE,'Set NIDS_SL_SOURCE to the existing SL SDK source for interoperability checks')
 class ExistingSLCompatibilityTests(unittest.TestCase):
+    """Check CNN artifacts against the existing SL codec and weighting implementation."""
     def state(self):
         from sl_runtime.exchange_state import ExchangeState
         state=ExchangeState('sl-a',('sl-a','sl-b'),encode_weights(weights()),'cnn-unit',CNNTemplate(),.1,lambda:self.now)
@@ -238,6 +240,7 @@ class ExistingSLCompatibilityTests(unittest.TestCase):
         raw=encode_weights(weights(.1),1,context('epoch',1,'sl-a','local'))
         return dict(state.common(),producer_peer_id='sl-a',samples=3,weights_sha256=sha(raw),weights_b64=base64.b64encode(raw).decode())
     def test_unmodified_sl_codec_and_weighted_fedavg_arithmetic(self):
+        """Check that the unmodified SL codec accepts CNN tensors and aggregates unequal sample counts correctly."""
         from sl_runtime.model_data import decode,encode,fedavg
         spec=CNNTemplate();a=decode(encode_weights(weights(0.)),spec);b=decode(encode_weights(weights(2.)),spec)
         result=fedavg([(a,1),(b,3)],spec)
@@ -259,6 +262,7 @@ class ExistingSLCompatibilityTests(unittest.TestCase):
 
 @unittest.skipUnless(SWOP_AVAILABLE,'Set NIDS_SWOP_SOURCE to the existing SWOP SDK source for controller tests')
 class CNNControllerTests(unittest.TestCase):
+    """Exercise round completion, session fencing, and receipt handling through the CNN controller adapter."""
     def scenario(self,mode=None):
         from nids_ml.adapters.swarm.controller import CNNController,ControllerConfig
         from swop.controller_io import TransportError,HTTPError
@@ -334,6 +338,7 @@ class CNNControllerTests(unittest.TestCase):
         self.assertEqual(http.posts,1);self.assertEqual(controller.records,[])
 
     def test_missing_completion_receipt_prevents_next_round(self):
+        """Leave one peer's receipt absent and check that the controller cannot open the next round."""
         from swop.controller_io import ControllerError
         controller,http,_,_=self.scenario('missing_receipt')
         with self.assertRaisesRegex(ControllerError,'TIMEOUT'):controller.run()
@@ -353,6 +358,7 @@ class CNNControllerTests(unittest.TestCase):
         self.assertEqual(len(controller.records),1)
 
     def test_identical_receipt_is_idempotent_and_conflicting_receipt_rejected(self):
+        """Replay a matching receipt, then change its contents to verify conflict rejection."""
         from swop.controller_io import ControllerError
         controller,http,store,_=self.scenario()
         controller.run();receipt=store.for_round(2)['sl-a']

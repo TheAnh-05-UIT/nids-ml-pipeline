@@ -23,15 +23,21 @@ ATTRS={'format':'S32','schema_version':'S16','status':'S16',
        'sample_count':'<u8','event_count':'<u8','content_sha256':'S64'}
 STATES=('UNKNOWN','MIXED')
 
-def require(ok,reason):
-    if not ok:raise ExportError(reason)
 
-def sha(data):return hashlib.sha256(data).hexdigest()
+def require(ok,reason):
+    if not ok:
+        raise ExportError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
 
 def bounded_json(value):
     data=canonical_bytes(value)
     require(len(data)<=JSON_BYTES,'ORDERED_JSON_SIZE_LIMIT')
     return data
+
 
 def read_json(data):
     require(type(data) is bytes and 0<len(data)<=JSON_BYTES,'ORDERED_JSON_SIZE_LIMIT')
@@ -39,13 +45,17 @@ def read_json(data):
     require(canonical_bytes(value)==data,'NONCANONICAL_ORDERED_JSON')
     return value
 
+
 @dataclass(frozen=True)
 class OrderedHdf5Sample:
+    """Carry a stored ordered tensor and its label state and digest for bounded reads."""
     tensor: OrderedFlowTensor
     # Chỉ cho phép đánh dấu loại khỏi supervised; đây không phải ground truth.
     label_state: str='UNKNOWN'
 
+
 def make_manifest(view,profile='flow-cnn-n20-t10'):
+    """Bind the ordered processing view to the fixed tensor profile and export contract."""
     value=dict(format=FORMAT,schema_version=VERSION,input_kind='synthetic_fixture',
         processing_view=validate_view_manifest(view),extraction_configuration=configuration(profile),
         storage_integration='ORDERED_SYNTHETIC_ONLY',
@@ -54,6 +64,7 @@ def make_manifest(view,profile='flow-cnn-n20-t10'):
         y_sentinel=-1,supervised_eligible=False,real_data_export='BLOCKED',native_ARM64='NOT_VERIFIED')
     bounded_json(value)
     return strict_json(canonical_bytes(value))
+
 
 MANIFEST_SCHEMA=dict(**{'$schema':'https://json-schema.org/draft/2020-12/schema'},
     title='Ordered-HDF5 synthetic manifest; no approval for real PCAP or labels',
@@ -65,7 +76,9 @@ MANIFEST_SCHEMA=dict(**{'$schema':'https://json-schema.org/draft/2020-12/schema'
         y_sentinel=dict(const=-1),supervised_eligible=dict(const=False),
         real_data_export=dict(const='BLOCKED'),native_ARM64=dict(const='NOT_VERIFIED'))))
 
+
 def validate_manifest(value):
+    """Verify the export schema, processing view identity, and extraction profile."""
     require(type(value) is dict,'ORDERED_MANIFEST_REQUIRED')
     structural(value,MANIFEST_SCHEMA)
     validate_configuration(value['extraction_configuration'])
@@ -73,11 +86,15 @@ def validate_manifest(value):
     require(canonical_bytes(value)==canonical_bytes(expected),'ORDERED_MANIFEST_MISMATCH')
     return expected
 
+
 def sample_hash(tensor,state):
+    """Bind ordered tensor bytes, canonical metadata, and label state to a sample digest."""
     require(type(state) is str and state in STATES,'SUPERVISED_OR_UNKNOWN_LABEL_POLICY')
     return sha(bounded_json(dict(metadata=tensor.metadata,tensor_sha256=sha(tensor.tensor_bytes),
                                 label_state=state,y=-1,supervised_mask=False)))
 
+
 def content_hash(manifest,events_digest,count,event_count):
+    """Bind the storage manifest to its event stream digest and data counts."""
     return sha(bounded_json(dict(manifest_sha256=sha(bounded_json(manifest)),
         events_sha256=events_digest,sample_count=count,event_count=event_count)))

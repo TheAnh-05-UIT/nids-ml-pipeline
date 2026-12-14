@@ -21,15 +21,18 @@ def load_fixture(path):
         raise ContractError('Invalid/budget-exceeding packet fixture list')
     if any(type(v) is not str for v in data['evidence_documents'].values()):
         raise ContractError('Expected evidence document strings')
+
     resolver=LabelResolver(data['rule_set'],{k:v.encode('utf-8') for k,v in data['evidence_documents'].items()},
                            data['approval_document'].encode('utf-8'))
-    capture=data['rule_set']['capture'];content=data['capture_fixture_text'].encode('utf-8')
+    capture=data['rule_set']['capture']
+    content=data['capture_fixture_text'].encode('utf-8')
     if capture['sha256']!=digest_bytes(content) or capture['size_bytes']!=len(content):
         raise ContractError('Synthetic capture fixture content mismatch')
     return data,resolver
 
 
 def main(argv=None):
+    """Dispatch synthetic label validation and schema checks without reading real captures."""
     parser=argparse.ArgumentParser(description='Synthetic label contract validation only; no PCAP input or real labeling.')
     sub=parser.add_subparsers(dest='command',required=True)
     schema=sub.add_parser('schema',help='Show schema or check a checked-in schema copy')
@@ -37,6 +40,7 @@ def main(argv=None):
     for name in ('validate','decide','aggregate'):
         p=sub.add_parser(name)
         p.add_argument('--fixture',required=True)
+
     args=parser.parse_args(argv)
     try:
         if args.command=='schema':

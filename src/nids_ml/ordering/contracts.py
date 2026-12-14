@@ -13,14 +13,15 @@ MAX_PACKET_BYTES = 16384
 
 
 class OrderingError(ValueError):
-    """Lỗi contract/lineage/completion: không xuất processing view hợp lệ giả."""
+    """Report a source manifest, record, or processing view that violates the ordering contract."""
 
 
 class OrderingLimitError(OrderingError):
-    """Vượt budget thì dừng; không tự nới giới hạn hoặc bỏ packet."""
+    """Report an ordering request that exceeds its admitted resource limits."""
 
 
 def ordering_policy():
+    """Return the canonical source and processing order rules bound into each view."""
     return dict(id='stable-packet-processing-view', version=VERSION,
                 scope='SYNTHETIC_TEST_ONLY', sort_keys=['timestamp_ns', 'source_packet_ordinal'],
                 tie_breaker='SOURCE_ORDINAL_ASCENDING', raw_mutation=False,
@@ -40,6 +41,7 @@ SOURCE_SCHEMA = dict(**{'$schema': 'https://json-schema.org/draft/2020-12/schema
 
 @dataclass(frozen=True)
 class OrderingLimits:
+    """Define the disk, packet, and memory bounds for preparing a processing view."""
     max_records: int = 100000
     sqlite_bytes: int = 64 * 1048576
     cache_kib: int = 1024
@@ -70,6 +72,7 @@ def checked(value, schema):
 
 
 def validate_source(value):
+    """Verify the source descriptor and its relationship to the ordering policy."""
     checked(value, SOURCE_SCHEMA)
     if canonical_bytes(value['ordering_policy']) != canonical_bytes(ordering_policy()):
         raise OrderingError('ORDERING_POLICY_MISMATCH')
@@ -91,7 +94,7 @@ def packet_bytes(packet):
 
 
 def source_order_digest(packets):
-    """Digest chuỗi source packet hashes, không sort hoặc lấy nhãn làm key."""
+    """Record packet identity in source order independently of any processing sort."""
     digest = hashlib.sha256(b'nids-source-order/1\x00')
     for packet in packets:
         digest.update(hashlib.sha256(packet_bytes(packet)).digest())
@@ -126,6 +129,7 @@ VIEW_SCHEMA = dict(**{'$schema': 'https://json-schema.org/draft/2020-12/schema'}
 
 
 def validate_view_manifest(value):
+    """Verify the processing view schema and the recorded ordering evidence."""
     checked(value, VIEW_SCHEMA)
     validate_source(value['source'])
     limits = OrderingLimits(**value['limits']).validate()

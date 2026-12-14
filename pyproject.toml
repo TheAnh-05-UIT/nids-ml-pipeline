@@ -1,5 +1,4 @@
 # Package metadata, console entry points and optional dependencies.
-# Metadata package, các lệnh CLI và dependencies tùy chọn.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
@@ -11,12 +10,11 @@ description = "Workspace phát triển pipeline học máy cho phát hiện xâm
 readme = "README.md"
 requires-python = ">=3.11"
 # Core audit tools use the standard library; native ML dependencies are optional.
-# Công cụ audit lõi dùng stdlib; dependencies ML/native được chọn riêng.
 dependencies = []
 
 [project.optional-dependencies]
-# Chỉ người dùng exporter mới cần extra này; data tools không tự kéo HDF5/ML.
-# Pins đã kiểm local; chưa là transitive lock hoặc native ARM64 validation.
+# Install the HDF5 extra for export and reading, or the CNN extra for model execution.
+# These are locally validated direct dependency versions.
 hdf5 = ["numpy==1.26.4", "h5py==3.16.0"]
 cnn = ["numpy==1.26.4", "h5py==3.16.0", "tensorflow==2.15.1", "keras==2.15.0"]
 

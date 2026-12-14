@@ -1,6 +1,4 @@
-"""Validate packet metadata and derive the fixed 11-feature flow representation.
-Kiểm metadata packet và tạo biểu diễn flow cố định 11 features.
-"""
+"""Build the fixed 11-feature packet vector and normalize it for the Flow CNN."""
 from dataclasses import dataclass
 from copy import deepcopy
 import hashlib
@@ -59,12 +57,15 @@ PACKET_SCHEMA=dict(**{'$schema':'https://json-schema.org/draft/2020-12/schema'},
 
 
 def checked(value,schema):
-    try:structural(value,schema)
-    except (ValueError,TypeError,RecursionError) as error:raise ExtractionError(str(error)) from error
+    try:
+        structural(value,schema)
+    except (ValueError,TypeError,RecursionError) as error:
+        raise ExtractionError(str(error)) from error
 
 
 @dataclass(frozen=True)
 class CaptureContext:
+    """Identify the source capture, run, and segment that belong to one processing stream."""
     capture_id:str
     capture_sha256:str
     run_id:str
@@ -72,6 +73,7 @@ class CaptureContext:
 
     @classmethod
     def from_dict(cls,value):
+        """Validate the serialized capture context before constructing its identity object."""
         checked(value,CONTEXT_SCHEMA)
         if any(re.fullmatch(r'[a-z0-9][a-z0-9._-]{0,63}',value[k]) is None
                for k in ('capture_id','run_id','segment_id')):
@@ -83,11 +85,12 @@ class CaptureContext:
 
 
 def packet_schema(input_kind='synthetic_fixture'):
-    """Giữ schema D1 bất biến; metadata PCAP có scope/version riêng từ D2B."""
+    """Describe the supported packet fields for the requested input source."""
     if input_kind == 'synthetic_fixture':
         return PACKET_SCHEMA
     if input_kind != 'decoded_pcap':
         raise ExtractionError('Unsupported packet input scope')
+
     schema = deepcopy(PACKET_SCHEMA)
     schema['title'] = 'Decoded PCAP IPv4 metadata; no supervised labels'
     schema['properties']['schema_version']['const'] = '1.1.0'
@@ -96,7 +99,9 @@ def packet_schema(input_kind='synthetic_fixture'):
 
 
 def configuration(profile='flow-cnn-n20-t10', *, input_kind='synthetic_fixture'):
-    if type(profile) is not str or profile not in PROFILES:raise ExtractionError('Unsupported extraction profile')
+    """Bind the selected profile to its window, tensor shape, feature order, and fixed scaling rule."""
+    if type(profile) is not str or profile not in PROFILES:
+        raise ExtractionError('Unsupported extraction profile')
     packet_schema(input_kind)
     result = dict(schema_version='1.0.0',extractor_version=EXTRACTOR_VERSION,profile=profile,
         input_kind='synthetic_fixture',feature_schema_version='lucid-flow-11/1.0.0-candidate',
@@ -117,20 +122,26 @@ def configuration(profile='flow-cnn-n20-t10', *, input_kind='synthetic_fixture')
 
 
 def validate_configuration(value):
-    if type(value) is not dict:raise ExtractionError('Expected extraction configuration')
+    """Reject feature configurations that diverge from the supported profile contract."""
+    if type(value) is not dict:
+        raise ExtractionError('Expected extraction configuration')
     expected=configuration(value.get('profile'), input_kind=value.get('input_kind'))
-    if canonical_bytes(value)!=canonical_bytes(expected):raise ExtractionError('Feature/flow configuration mismatch')
+    if canonical_bytes(value)!=canonical_bytes(expected):
+        raise ExtractionError('Feature/flow configuration mismatch')
     return expected
 
 
 def encode_protocol_stack(value):
-    if type(value) is not str or not 1<=len(value)<=256:raise ExtractionError('Invalid protocol stack')
+    """Encode known protocol tokens into fixed bits and retain unsupported tokens for reporting."""
+    if type(value) is not str or not 1<=len(value)<=256:
+        raise ExtractionError('Invalid protocol stack')
     tokens=set(re.findall(TOKEN_PATTERN,value.lower()))
     return sum(PROTOCOL_BITS[t] for t in tokens if t in PROTOCOL_BITS),tuple(sorted(tokens-set(PROTOCOL_BITS)))
 
 
 @dataclass(frozen=True)
 class FeaturePacket:
+    """Carry both the observed direction and the canonical bidirectional key alongside the feature vector."""
     context:CaptureContext
     ordinal:int
     timestamp_ns:int
@@ -143,38 +154,63 @@ class FeaturePacket:
 
 
 def extract_features(packet, *, input_kind='synthetic_fixture'):
+    """Validate an unfragmented IPv4 packet and extract the fixed 11-feature vector.
+
+    The observed tuple preserves direction. Sorting the endpoint pairs creates one key for both directions of the same connection.
+
+    Raises:
+        UnsupportedPacketError: If the packet protocol or fragmentation is outside the supported scope.
+        ExtractionError: If the packet fields are inconsistent or invalid.
+    """
     checked(packet,packet_schema(input_kind))
     context=CaptureContext.from_dict(packet['capture'])
     if packet['ip_version']!=4 or packet['ip_protocol'] not in (1,6,17) or packet['fragmented']:
         raise UnsupportedPacketError('Only decoded, unfragmented IPv4 TCP/UDP/ICMP supported')
     addresses=[]
+
     for field in ('src_ip','dst_ip'):
-        try:ip=ipaddress.ip_address(packet[field])
-        except (ValueError,TypeError) as error:raise ExtractionError('Expected literal IPv4 endpoints') from error
-        if ip.version!=4 or str(ip)!=packet[field]:raise ExtractionError('Noncanonical IPv4 endpoint')
+        try:
+            ip=ipaddress.ip_address(packet[field])
+        except (ValueError,TypeError) as error:
+            raise ExtractionError('Expected literal IPv4 endpoints') from error
+        if ip.version!=4 or str(ip)!=packet[field]:
+            raise ExtractionError('Noncanonical IPv4 endpoint')
         addresses.append(str(ip))
-    if len(packet['highest_layer'].encode('utf-8'))>128:raise ExtractionError('Higher protocol name too large')
-    protocol=packet['ip_protocol'];kind={6:'tcp',17:'udp',1:'icmp'}[protocol]
+    if len(packet['highest_layer'].encode('utf-8'))>128:
+        raise ExtractionError('Higher protocol name too large')
+
+    protocol=packet['ip_protocol']
+    kind={6:'tcp',17:'udp',1:'icmp'}[protocol]
     if packet[kind] is None or any(packet[k] is not None for k in ('tcp','udp','icmp') if k!=kind):
         raise ExtractionError('Missing or inconsistent transport fields')
-    if packet['ip_length']<(40 if protocol==6 else 28):raise ExtractionError('IP length below minimum headers')
-    transport=packet[kind];src_port=dst_port=0
-    tcp_values=[0,0,0,0];udp_length=icmp_type=0;icmp_id=None
+    if packet['ip_length']<(40 if protocol==6 else 28):
+        raise ExtractionError('IP length below minimum headers')
+
+    transport=packet[kind]
+    src_port=dst_port=0
+    tcp_values=[0,0,0,0]
+    udp_length=icmp_type=0
+    icmp_id=None
     if protocol in (6,17):
         src_port,dst_port=transport['src_port'],transport['dst_port']
     if protocol==6:
-        if transport['length']>packet['ip_length']-40:raise ExtractionError('TCP payload exceeds IP length')
+        if transport['length']>packet['ip_length']-40:
+            raise ExtractionError('TCP payload exceeds IP length')
         tcp_values=[transport['length'],transport['ack'],transport['flags'],transport['window_size']]
     elif protocol==17:
-        if transport['length']>packet['ip_length']-20:raise ExtractionError('UDP length exceeds IP payload')
+        if transport['length']>packet['ip_length']-20:
+            raise ExtractionError('UDP length exceeds IP payload')
         udp_length=transport['length']
     else:
         icmp_type,icmp_id=transport['type'],transport['identifier']
     bits,unknown=encode_protocol_stack(packet['protocol_stack'])
     higher=int(hashlib.sha256(packet['highest_layer'].encode('utf-8')).hexdigest(),16)%100000000
     values=(packet['timestamp_ns']/1e9,packet['ip_length'],higher,packet['ip_flags'],bits,*tcp_values,udp_length,icmp_type)
-    if len(values)!=11 or not all(math.isfinite(v) for v in values):raise ExtractionError('Invalid 11-feature vector')
+    if len(values)!=11 or not all(math.isfinite(v) for v in values):
+        raise ExtractionError('Invalid 11-feature vector')
+
     forward=(addresses[0],src_port,addresses[1],dst_port,protocol)
+    # Sort endpoint pairs together so reverse packets share the same key without losing direction.
     ends=sorted(((addresses[0],src_port),(addresses[1],dst_port)))
     key=(ends[0][0],ends[0][1],ends[1][0],ends[1][1],protocol)
     return FeaturePacket(context,packet['ordinal'],packet['timestamp_ns'],forward,key,values,
@@ -182,6 +218,7 @@ def extract_features(packet, *, input_kind='synthetic_fixture'):
 
 
 def normalize_row(values,relative_ns):
+    """Replace absolute time with flow-relative seconds and scale each feature by its fixed nominal maximum."""
     if type(values) not in (list,tuple) or type(relative_ns) is not int or not 0<=relative_ns<=10000000000 or len(values)!=11:
         raise ExtractionError('Invalid relative timestamp or feature count')
     if any(type(v) not in (int,float) or not math.isfinite(v) or v<0 for v in values):

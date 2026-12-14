@@ -57,6 +57,7 @@ def validate_config(config):
 
 
 def run_audit(config, workspace, output, progress=None, reuse_quality_from=None):
+    """Audit configured sources with bounded candidate mapping and optionally reuse verified quality reports."""
     validate_config(config)
     workspace = Path(workspace).resolve()
     output = Path(output).absolute()
@@ -140,6 +141,7 @@ def run_audit(config, workspace, output, progress=None, reuse_quality_from=None)
 
 
 def main(argv=None):
+    """Run the multi-capture admission audit and report its result without importing training labels."""
     parser = argparse.ArgumentParser(description='Full source quality/order, bounded prefix mapping; no label import/training.')
     parser.add_argument('--config', required=True)
     parser.add_argument('--workspace', default=str(Path(__file__).resolve().parents[3]))

@@ -8,9 +8,11 @@ DDOS_TYPES=frozenset(('DDoS_HTTP','DDoS_TCP','DDoS_UDP','DDoS_ICMP'))
 
 def dataset_label_decision(attack_label,attack_type,*,mapping_state,manifest_approved=False):
     """Caller tương lai phải xác minh approval/lineage; mặc định fail-closed."""
-    if type(manifest_approved) is not bool:raise AlignmentError('EXPLICIT_POLICY_APPROVAL_REQUIRED')
+    if type(manifest_approved) is not bool:
+        raise AlignmentError('EXPLICIT_POLICY_APPROVAL_REQUIRED')
     result=dict(label='UNKNOWN',y=None,supervised_eligible=False,evidence_tier='DATASET_PROVIDED_ROW')
-    if not manifest_approved:return {**result,'reason':'POLICY_NOT_APPROVED'}
+    if not manifest_approved:
+        return {**result,'reason':'POLICY_NOT_APPROVED'}
     if mapping_state!='GLOBAL_UNIQUE_CONTENT_AND_TIME_CANDIDATE':
         return {**result,'reason':'MAPPING_NOT_UNIQUE_OR_INCOMPLETE'}
     if type(attack_label) is not str or type(attack_type) is not str:
@@ -27,8 +29,10 @@ def dataset_label_decision(attack_label,attack_type,*,mapping_state,manifest_app
 def ordering_gate(timestamp_regressions,*,source_complete):
     if type(timestamp_regressions) is not int or timestamp_regressions<0 or type(source_complete) is not bool:
         raise AlignmentError('INVALID_ORDERING_EVIDENCE')
-    if not source_complete:return dict(status='BLOCKED',reason='INCOMPLETE_SOURCE',sorting_performed=False)
-    if timestamp_regressions:return dict(status='BLOCKED',reason='CAPTURE_ORDER_TIMESTAMP_REGRESSION',sorting_performed=False)
+    if not source_complete:
+        return dict(status='BLOCKED',reason='INCOMPLETE_SOURCE',sorting_performed=False)
+    if timestamp_regressions:
+        return dict(status='BLOCKED',reason='CAPTURE_ORDER_TIMESTAMP_REGRESSION',sorting_performed=False)
     return dict(status='PASS_CAPTURE_ORDER',reason='MONOTONIC_COMPLETE_CAPTURE',sorting_performed=False)
 
 

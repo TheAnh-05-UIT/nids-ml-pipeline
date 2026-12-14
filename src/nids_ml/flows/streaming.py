@@ -32,9 +32,7 @@ VECTOR = struct.Struct('<10Q')
 
 @dataclass(frozen=True)
 class SourceRecord:
-    """Keep every source position, including outside-scope and unsafe packets.
-    Giữ mọi vị trí nguồn, kể cả packet ngoài scope hoặc cần quarantine.
-    """
+    """Represent one decoder event, including records that cannot become feature packets."""
     ordinal: int
     timestamp_ns: int
     disposition: str
@@ -43,6 +41,7 @@ class SourceRecord:
 
 @dataclass(frozen=True)
 class StreamingLimits:
+    """Define bounds on input, in-memory state, and the on-disk window spool."""
     max_input_packets: int = 30_000_000
     max_heap_packets: int = 4096
     sqlite_bytes: int = 256 * 1024**2
@@ -93,6 +92,7 @@ class WindowSpool:
     def _check_packet(self, packet):
         # Caller must use extract_features/map_record; the dataclass is internal.
         # Caller dùng extract_features/map_record; kiểm thêm identity và bounds tại đây.
+        """Validate capture identity and packet fields before accepting a record into the spool."""
         if type(packet) is not FeaturePacket or packet.context != self.context:
             raise ExtractionError('STREAM_FEATURE_CONTEXT')
         if (type(packet.ordinal) is not int or not 1 <= packet.ordinal < 2**63
@@ -123,6 +123,7 @@ class WindowSpool:
         normalize_row(packet.features, 0)
 
     def _guard(self, db):
+        """Check the spool's resource bounds before committing further work."""
         if self.resource_guard is not None:
             self.resource_guard()
         if time.monotonic() - self.started > self.limits.timeout_seconds:
@@ -135,6 +136,7 @@ class WindowSpool:
             raise ResourceLimitError('STREAM_SQLITE_BUDGET')
 
     def _flush(self, db, anchor, window, complete, poison=False):
+        """Emit one window with its completeness and eligibility evidence before releasing spool state."""
         db.commit()
         self._guard(db)
         engine = FlowExtractor(self.context, self.config)
@@ -179,12 +181,11 @@ class WindowSpool:
         return self._run(packets, input_complete=input_complete, full_source=False)
 
     def run_records(self, records, *, input_complete):
-        """Use all decoded ordinals for anchors and conservative window quarantine.
-        Dùng đủ ordinal để đặt anchor và loại toàn window có packet không an toàn.
-        """
+        """Process a full decoder event stream and preserve evidence for ineligible source records."""
         return self._run(records, input_complete=input_complete, full_source=True)
 
     def _run(self, packets, *, input_complete, full_source):
+        """Stream packets through the spool, drain eligible windows, and retain failure evidence on abort."""
         if self.status != 'NEW' or type(input_complete) is not bool:
             raise ExtractionError('STREAM_SINGLE_USE_AND_COMPLETENESS_REQUIRED')
         self.status = 'RUNNING'

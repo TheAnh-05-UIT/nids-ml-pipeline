@@ -20,6 +20,7 @@ SELECT_ORDER = 'SELECT timestamp_ns,source_ordinal,packet_sha256 FROM packets OR
 
 @dataclass(frozen=True)
 class ProcessingRecord:
+    """Bind a processing ordinal to the timestamp and identity of a source record."""
     processing_index: int
     source_packet_ordinal: int
     timestamp_ns: int
@@ -112,7 +113,7 @@ def _source_stats(db, source):
 
 
 def build_processing_view(packets, source, output, *, limits=None):
-    """Hoàn tất index trước khi publish manifest; partial/failed artifacts được giữ riêng."""
+    """Build the deterministic processing-order view and retain evidence of the original packet order."""
     source = validate_source(source)
     limits = (OrderingLimits() if limits is None else limits)
     if not isinstance(limits, OrderingLimits):
@@ -226,7 +227,7 @@ def _open_readonly(path, cache_kib):
 
 
 def validate_processing_view(output):
-    """Đọc hết index để kiểm semantic digest; không decode PCAP hoặc load ML."""
+    """Verify view identity, completeness, and ordering evidence before iteration."""
     manifest, path = _read_manifest(output)
     signature = file_signature(path)
     with closing(_open_readonly(path, manifest['limits']['cache_kib'])) as db:
@@ -246,7 +247,7 @@ def validate_processing_view(output):
 
 
 def iter_processing_view(output):
-    """Validate toàn index trước khi yield references; caller phải consume hết stream."""
+    """Yield verified source references in processing order."""
     manifest = validate_processing_view(output)
     path = regular_file(Path(output).absolute()/'index.sqlite')
     signature = file_signature(path)

@@ -22,6 +22,7 @@ from nids_ml.evaluation.full_plan import combine
 
 
 class FullSwarmTests(unittest.TestCase):
+    """Test full-plan job boundaries and the twelve-round CNN exchange with real loopback services."""
     def setUp(self):
         self.fx=fixtures.FullPlanTests();self.fx.setUp();self.addCleanup(self.fx.doCleanups)
         self.m=self.fx.compile(passes=3)
@@ -58,6 +59,7 @@ class FullSwarmTests(unittest.TestCase):
             evaluate_checkpoint('missing','missing',0,'missing','missing',split='test',**self.kw)
 
     def test_twelve_round_loopback_fedavg_and_frozen_evaluation(self):
+        """Run both clients against a synthetic twelve-round plan, replay FedAvg, and verify held-out checkpoint evaluation."""
         from nids_ml.data.catalog import identity,class_counts
         from nids_ml.labeling.contracts import canonical_bytes
         from nids_ml.pcap.decoder import file_sha256

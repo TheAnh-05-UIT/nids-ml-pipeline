@@ -16,6 +16,7 @@ def read_json(path):
 
 
 def verify_exchange(controller,client_a,client_b,*,template=None,batch=False):
+    """Verify the two-client contribution, receipt, and checkpoint chain and independently recompute the global tensors."""
     import numpy as np
     spec=CNNTemplate() if template is None else template
     dataset_key='catalog_id' if batch else 'dataset_sha256'
@@ -25,7 +26,9 @@ def verify_exchange(controller,client_a,client_b,*,template=None,batch=False):
     control=read_json(controller/'result.json')
     require(control['status']=='PASS' and len(control['rounds'])==2
             and control['model_id']==spec.identity,'CONTROLLER_RESULT')
-    epoch=control['instance_id'];results={}
+    epoch=control['instance_id']
+    results={}
+
     for peer,directory in directories.items():
         require(not (directory/'FAILED.json').exists(),'CLIENT_FAILED')
         result=read_json(directory/'result.json')
@@ -37,10 +40,16 @@ def verify_exchange(controller,client_a,client_b,*,template=None,batch=False):
         require(result['label_provenance']=='DATASET_PROVIDED_MAPPED'
                 and result['independent_ground_truth_verified'] is False,'LABEL_PROVENANCE')
         results[peer]=result
+
     require(results['sl-a'][dataset_key]==results['sl-b'][dataset_key],'CLIENT_DATASETS_DIFFER')
-    rounds=[];previous=None;previous_payload=None
+    rounds=[]
+    previous=None
+    previous_payload=None
     for rid in (1,2):
-        locals={};global_raws={};records={};messages={}
+        locals={}
+        global_raws={}
+        records={}
+        messages={}
         aggregator=PARTICIPANTS[(rid-1)%2]
         for peer,directory in directories.items():
             rec=results[peer]['rounds'][rid-1]
@@ -77,7 +86,9 @@ def verify_exchange(controller,client_a,client_b,*,template=None,batch=False):
                         and sha(','.join(map(str,ids)).encode())==subset['sample_ids_sha256']
                         and sum(subset['class_counts'].values())==rec['samples'],
                         'SUBSET_SAMPLE_COUNT')
-            messages[peer]=msg;records[peer]=rec;global_raws[peer]=global_raw
+            messages[peer]=msg
+            records[peer]=rec
+            global_raws[peer]=global_raw
         require(global_raws['sl-a']==global_raws['sl-b'],'GLOBAL_MODELS_DIFFER')
         require(messages['sl-a']==messages['sl-b'],'GLOBAL_MESSAGES_DIFFER')
         require(len({record['base_tensor_sha256'] for record in records.values()})==1,'INITIAL_MODELS_DIFFER')
@@ -101,7 +112,8 @@ def verify_exchange(controller,client_a,client_b,*,template=None,batch=False):
         rounds.append(dict(round_id=rid,aggregator=aggregator,samples={p:r['samples'] for p,r in records.items()},
                            fedavg_max_absolute_error=maximum,global_sha256=sha(global_raws['sl-a']),
                            both_clients_applied=True,previous_global_used=True))
-        previous=tensor_sha;previous_payload=sha(global_raws['sl-a'])
+        previous=tensor_sha
+        previous_payload=sha(global_raws['sl-a'])
     if batch:
         for peer,result in results.items():
             used=set().union(*(set(r['training']['subset']['sample_ids']) for r in result['rounds']))

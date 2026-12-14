@@ -23,13 +23,16 @@ def main():
         schema=json.loads((ROOT/'contracts/feature-policy.schema.json').read_text(encoding='utf-8'))
         eda=read_published_report(ROOT/'artifacts/runs/data001-kaggle-v5-ml-20261106','data_quality.json')
         validate_policy(policy,schema,eda['raw_feature_columns'])
-        if policy['dataset_sha256']!=eda['input']['sha256']:raise ValueError('Wrong dataset identity')
+        if policy['dataset_sha256']!=eda['input']['sha256']:
+            raise ValueError('Wrong dataset identity')
         print(json.dumps({'status':'PASS','policies':len(policy['policies']),'features_per_policy':len(policy['raw_feature_order']),
                           'scope':'Supported local schema keywords + exact feature coverage, labels, dataset identity',
                           'applied_to_data':False}))
         return 0
     except (ValueError,KeyError,OSError,TypeError) as exc:
-        print(json.dumps({'status':'FAIL','error':str(exc)[:250]}));return 2
+        print(json.dumps({'status':'FAIL','error':str(exc)[:250]}))
+        return 2
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    raise SystemExit(main())

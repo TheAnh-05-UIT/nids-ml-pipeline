@@ -16,12 +16,14 @@ from nids_ml.ordering.view import iter_processing_view, validate_processing_view
 
 
 def main(argv=None):
+    """Extract ordered flow tensors from a synthetic source and its stable processing view."""
     parser=argparse.ArgumentParser(description='Synthetic packets + stable view -> ordered flow tensors; no PCAP/HDF5/training.')
     parser.add_argument('--view',required=True)
     parser.add_argument('--fixture',required=True)
     parser.add_argument('--profile',choices=sorted(PROFILES),default='flow-cnn-n20-t10')
     parser.add_argument('--config')
     args=parser.parse_args(argv)
+
     try:
         workspace=Path(__file__).resolve().parents[3]
         if Path(args.view).resolve().is_relative_to((workspace/'data/raw').resolve()):
@@ -32,7 +34,8 @@ def main(argv=None):
             raise ValueError('FIXTURE_AND_VIEW_SOURCE_MISMATCH')
         lookup=SyntheticPacketLookup(fixture['packets'],fixture['source'])
         config=configuration(args.profile) if args.config is None else validate_configuration(read_fixture_json(args.config))
-        if config['profile']!=args.profile:raise ValueError('ORDERED_PROFILE_CONFIG_MISMATCH')
+        if config['profile']!=args.profile:
+            raise ValueError('ORDERED_PROFILE_CONFIG_MISMATCH')
         extractor=OrderedFlowExtractor(view,config)
         # CLI fixture bị chặn 1 MiB/1024 packets; library API dùng streaming events.
         events=[event.to_dict() for event in extractor.run(iter_processing_view(args.view),lookup,input_complete=True)]
@@ -46,4 +49,5 @@ def main(argv=None):
         return 2
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    raise SystemExit(main())

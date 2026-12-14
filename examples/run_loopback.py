@@ -14,6 +14,7 @@ SDK_MODULES = {"sn": "sn_mvp/api.py", "sl": "sl_runtime/__init__.py",
 
 
 def main():
+    """Resolve the supplied SDK paths and run the synthetic two-client fixture with local services."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--service-python", required=True, type=Path)

@@ -13,6 +13,7 @@ RUNS_ROOT=Path(__file__).resolve().parents[4]/'artifacts/runs'
 
 
 def safe_path(path,*,existing):
+    """Check whether a path can be safely opened as an existing artifact or a new target."""
     path=Path(path).absolute()
     if path.suffix.lower() not in ('.h5','.hdf5') or not path.resolve().is_relative_to(RUNS_ROOT.resolve()):
         raise ExportError('HDF5_PATH_UNDER_ARTIFACTS_RUNS_REQUIRED')
@@ -21,11 +22,15 @@ def safe_path(path,*,existing):
             info=part.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info,'st_file_attributes',0)&getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',1024):
                 raise ExportError('SYMLINK_OR_REPARSE_PATH')
-    if not path.parent.is_dir():raise ExportError('EXISTING_OUTPUT_PARENT_REQUIRED')
+    if not path.parent.is_dir():
+        raise ExportError('EXISTING_OUTPUT_PARENT_REQUIRED')
     if existing:
-        if not path.is_file() or path.stat().st_nlink!=1:raise ExportError('INDEPENDENT_REGULAR_HDF5_REQUIRED')
-        if path.stat().st_size>MAX_FILE_BYTES:raise ExportError('HDF5_FILE_SIZE_LIMIT')
-    elif os.path.lexists(path):raise ExportError('OUTPUT_EXISTS_NO_OVERWRITE')
+        if not path.is_file() or path.stat().st_nlink!=1:
+            raise ExportError('INDEPENDENT_REGULAR_HDF5_REQUIRED')
+        if path.stat().st_size>MAX_FILE_BYTES:
+            raise ExportError('HDF5_FILE_SIZE_LIMIT')
+    elif os.path.lexists(path):
+        raise ExportError('OUTPUT_EXISTS_NO_OVERWRITE')
     return path
 
 
@@ -40,6 +45,7 @@ def file_sha(path):
 
 
 def staging_path(target):
+    """Choose a temporary peer path for writing the artifact before verification and publication."""
     target=safe_path(target,existing=False)
     directory=Path(tempfile.mkdtemp(prefix='.'+target.name+'.pending-',dir=target.parent))
     return directory/'payload.hdf5'
@@ -48,6 +54,7 @@ def staging_path(target):
 def publish(stage,target):
     # Hard-link creation là no-clobber trên cùng filesystem, không dùng replace().
     # Sau commit chỉ còn một link; không hỗ trợ filesystem không có hard links.
+    """Publish the verified staged file without overwriting a competing output."""
     linked=False
     try:
         os.link(stage,target)
@@ -59,5 +66,7 @@ def publish(stage,target):
             if (left.st_dev,left.st_ino)==(right.st_dev,right.st_ino):
                 target.unlink()  # Chỉ rollback link mới của chính lần publish này.
         raise ExportError('ATOMIC_NO_CLOBBER_PUBLICATION_FAILED') from error
-    try:stage.parent.rmdir()  # Chỉ thư mục staging riêng đã rỗng.
-    except OSError:pass
+    try:
+        stage.parent.rmdir()  # Chỉ thư mục staging riêng đã rỗng.
+    except OSError:
+        pass

@@ -18,6 +18,7 @@ from nids_ml.validation.workspace import workspace_path, write_json
 
 
 def main(argv=None, default_workspace=None):
+    """Dispatch CSV discovery and bounded exploratory analysis without training a model."""
     parser = argparse.ArgumentParser(description='Bounded CSV EDA only; no download or ML training.')
     parser.add_argument('--workspace', default=str(default_workspace or Path.cwd()))
     sub = parser.add_subparsers(dest='command', required=True)

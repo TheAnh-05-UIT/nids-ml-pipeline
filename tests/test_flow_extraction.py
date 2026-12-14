@@ -103,7 +103,9 @@ class FeatureTests(unittest.TestCase):
 
 
 class WindowTests(unittest.TestCase):
+    """Check boundary, ordering, truncation, padding, and receipt behavior for flow windows."""
     def test_short_flow_padding_relative_time_and_float32(self):
+        """Verify the normalized first rows and zero-filled remainder of a short flow tensor."""
         p=packet(timestamp_ns=1700000000000000000);q=packet(ordinal=2,timestamp_ns=p['timestamp_ns']+2500000000)
         for profile,n in [('flow-cnn-n20-t10',20),('paper-table3-n10',10)]:
             e,windows,events=tensors([p,q],profile);w=windows[0]
@@ -115,6 +117,7 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(events[-1].status,'COMPLETE')
 
     def test_bidirectional_group_preserves_packet_order(self):
+        """Combine both directions into one flow and verify the retained packet order."""
         _,windows,_=tensors([packet(),packet(ordinal=2,timestamp_ns=1,reverse=True)])
         self.assertEqual(len(windows),1);m=windows[0].metadata
         self.assertEqual(m['retained_ordinals'],[1,2]);self.assertEqual(m['forward_packet_count'],1);self.assertEqual(m['reverse_packet_count'],1)
@@ -138,6 +141,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual([w.metadata['first_ordinal'] for w in windows],[1,2,3])
 
     def test_overflow_keeps_all_receipts_counts_and_digest(self):
+        """Verify that packets beyond the retention cap still contribute to full-window evidence."""
         source=[packet(ordinal=i+1,timestamp_ns=i) for i in range(25)]
         for profile,n in [('flow-cnn-n20-t10',20),('paper-table3-n10',10)]:
             e,windows,events=tensors(source,profile);m=windows[0].metadata

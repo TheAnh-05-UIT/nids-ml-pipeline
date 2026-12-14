@@ -28,6 +28,7 @@ FORMAT_RISK = frozenset(('dns.qry.name.len', 'mqtt.conack.flags', 'mqtt.protonam
 
 @dataclass(frozen=True)
 class EdaOptions:
+    """Define the row, sample, and reporting bounds for CSV exploration."""
     seed: int = 42
     sample_rows: int = 1024
     sample_cells: int = 65536
@@ -52,10 +53,13 @@ class EdaOptions:
 
 class BoundedLines:
     """Giới hạn cả record CSV nhiều dòng; không chỉ giới hạn một field."""
+
     def __init__(self, stream, limit):
         self.stream, self.limit, self.used = stream, limit, 0
+
     def __iter__(self):
         return self
+
     def __next__(self):
         line = self.stream.readline(self.limit + 1)
         if not line:
@@ -64,6 +68,7 @@ class BoundedLines:
         if self.used > self.limit:
             raise ValueError('CSV logical record exceeds character limit')
         return line
+
     def record(self, reader):
         self.used = 0
         return next(reader)
@@ -78,6 +83,7 @@ def classify(raw):
         return 'null_token', None
     if token in NAN_TOKENS:
         return 'nan', None
+
     try:
         number = float(value)
     except ValueError:
@@ -95,6 +101,7 @@ def token_preview(raw, limit):
 
 
 class ColumnStats:
+    """Accumulate bounded per-column quality and numeric summaries while streaming CSV rows."""
     def __init__(self):
         self.counts = Counter()
         self.minimum = self.maximum = None
@@ -103,6 +110,7 @@ class ColumnStats:
         self.moment_overflow = False
         self.first_hash = None
         self.multiple_raw_values = False
+
     def add(self, raw):
         kind, number = classify(raw)
         self.counts[kind] += 1
@@ -121,12 +129,14 @@ class ColumnStats:
             self.m2 += delta * (number - self.mean)
             self.moment_overflow |= not math.isfinite(self.mean) or not math.isfinite(self.m2)
         return number
+
     def report(self):
         finite, text = self.counts['finite_numeric'], self.counts['text']
         dtype = ('mixed_numeric_string' if finite and text else 'string' if text
                  else 'numeric_integer_like' if finite and self.integer_like
                  else 'numeric_real' if finite else 'no_finite_or_text_values')
         std = math.sqrt(max(0., self.m2 / finite)) if finite and not self.moment_overflow else None
+
         return {'inferred_dtype': dtype, 'cell_counts': {key: self.counts[key] for key in
                     ('blank', 'null_token', 'nan', 'infinity', 'finite_numeric', 'text')},
                 'numeric_min': self.minimum, 'numeric_max': self.maximum,
@@ -144,12 +154,14 @@ def pearson(pairs):
     sx, sy = max(map(abs, xs)), max(map(abs, ys))
     if sx == 0 or sy == 0:
         return {'n': len(rows), 'pearson': None, 'reason': 'constant_column'}
+
     xs, ys = [x / sx for x in xs], [y / sy for y in ys]
     mx, my = math.fsum(xs) / len(xs), math.fsum(ys) / len(ys)
     xx = math.fsum((x - mx)**2 for x in xs)
     yy = math.fsum((y - my)**2 for y in ys)
     if xx == 0 or yy == 0:
         return {'n': len(rows), 'pearson': None, 'reason': 'constant_column'}
+
     denominator = math.sqrt(xx) * math.sqrt(yy)
     if denominator == 0:
         return {'n': len(rows), 'pearson': None, 'reason': 'numeric_precision_limit'}
@@ -164,7 +176,9 @@ def sample_distribution(values, top):
         if not numbers:
             return None
         index = (len(numbers) - 1) * q
-        low = int(index); fraction = index - low
+        low = int(index)
+        fraction = index - low
+
         return numbers[low] * (1 - fraction) + numbers[min(low + 1, len(numbers) - 1)] * fraction
     histogram = None
     if numbers:
@@ -191,6 +205,7 @@ def analyze_csv(path, label_columns, scratch_parent, options=None, encoding='utf
         raise ValueError('Unsupported explicit CSV encoding')
     if not label_columns or len(label_columns) > 8 or len(set(label_columns)) != len(label_columns):
         raise ValueError('Explicit distinct label columns required, at most eight')
+
     identity = fingerprint(path)
     old_field_limit = csv.field_size_limit(options.max_record_chars)
     try:
@@ -283,6 +298,7 @@ def analyze_csv(path, label_columns, scratch_parent, options=None, encoding='utf
         csv.field_size_limit(old_field_limit)
     if fingerprint(path) != identity:
         raise ValueError('Input changed during EDA; reports not published')
+
     columns = []
     for i, (name, item) in enumerate(zip(header, stats)):
         columns.append({'name': name, 'role': 'label' if i in label_ids else 'raw_feature',
@@ -293,6 +309,7 @@ def analyze_csv(path, label_columns, scratch_parent, options=None, encoding='utf
                      **pearson([(row[i][1], row[j][1]) for row in reservoir])}
                     for p, i in enumerate(chosen) for j in chosen[p + 1:]]
     leakage, associations = [], []
+
     for i in feature_ids:
         reasons = []
         if NAME_RISK.search(header[i]):
@@ -325,6 +342,7 @@ def analyze_csv(path, label_columns, scratch_parent, options=None, encoding='utf
         if reasons:
             leakage.append({'column': header[i], 'reasons': reasons, 'sample_label_purity': purity,
                             'decision': 'REVIEW_ONLY; no feature removed or selected'})
+
     return {'schema_version': '1.0.0', 'analysis_status': 'COMPLETE_LOCAL_SCAN_NOT_TASK_ACCEPTANCE',
         'input': identity, 'encoding': encoding, 'row_count': rows, 'column_count': len(header),
         'label_columns': list(label_columns), 'raw_feature_columns': [header[i] for i in feature_ids],

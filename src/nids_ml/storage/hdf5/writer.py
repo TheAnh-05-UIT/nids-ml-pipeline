@@ -17,16 +17,23 @@ def _append(handle,index,array,meta,labels,sample_hash):
         supervised_mask=labels['supervised_mask'],dataset_proposed_y=labels['dataset_proposed_y'],
         metadata_json=canonical_bytes(meta),labels_json=canonical_bytes(labels),sample_sha256=sample_hash.encode('ascii'))
     for name,value in values.items():
-        data=handle[name];data.resize(index+1,axis=0);data[index]=value
+        data=handle[name]
+        data.resize(index+1,axis=0)
+        data[index]=value
 
 
 def write_flows(path,samples,manifest,*,compression='gzip',max_samples=MAX_SAMPLES):
-    """Không sort iterable; verified chỉ nhận decision synthetic có evidence binding."""
+    """Validate samples incrementally, write a staged HDF5 file, and publish only after the completed artifact verifies."""
     manifest=validate_manifest(manifest)
     require(type(max_samples) is int and 1<=max_samples<=MAX_SAMPLES,'MAX_SAMPLES')
     require(compression in (None,'gzip'),'COMPRESSION_NOT_SUPPORTED')
-    target=atomic.safe_path(path,existing=False);np,h5py=backend()
-    stage=atomic.staging_path(target);seen=set();chain=hashlib.sha256();count=0
+    target=atomic.safe_path(path,existing=False)
+    np,h5py=backend()
+    stage=atomic.staging_path(target)
+    seen=set()
+    chain=hashlib.sha256()
+    count=0
+
     try:
         with h5py.File(stage,'x') as handle:
             attrs=dict(format=FORMAT,schema_version=VERSION,status='STAGED',sample_count=0,content_sha256='')
@@ -34,11 +41,14 @@ def write_flows(path,samples,manifest,*,compression='gzip',max_samples=MAX_SAMPL
                 manifest_size=JSON_BYTES,row_types=ROW_DTYPES,tensor_shape=manifest['extraction_configuration']['tensor_shape'],
                 chunk_rows=CHUNK_ROWS,compression=compression)
             for sample in samples:
-                if count>=max_samples:raise ExportError('SAMPLE_LIMIT')
+                if count>=max_samples:
+                    raise ExportError('SAMPLE_LIMIT')
                 array,meta,labels,sample_hash=validate_sample(sample,manifest)
-                require(meta['flow_id'] not in seen,'DUPLICATE_FLOW_WINDOW');seen.add(meta['flow_id'])
+                require(meta['flow_id'] not in seen,'DUPLICATE_FLOW_WINDOW')
+                seen.add(meta['flow_id'])
                 _append(handle,count,array,meta,labels,sample_hash)
-                chain.update(bytes.fromhex(sample_hash));count+=1
+                chain.update(bytes.fromhex(sample_hash))
+                count+=1
                 if count%CHUNK_ROWS==0:
                     handle.flush()
                     require(stage.stat().st_size<=MAX_FILE_BYTES,'HDF5_FILE_SIZE_LIMIT')
@@ -48,7 +58,8 @@ def write_flows(path,samples,manifest,*,compression='gzip',max_samples=MAX_SAMPL
             handle.flush()
         report=_validate(stage,expected_status='STAGED')
         with h5py.File(stage,'r+') as handle:
-            handle.attrs.modify('status',b'COMPLETE');handle.flush()
+            handle.attrs.modify('status',b'COMPLETE')
+            handle.flush()
         atomic.publish(stage,target)
         report.update(path=str(target),file_sha256=atomic.file_sha(target),file_signature=atomic.signature(target))
         return report

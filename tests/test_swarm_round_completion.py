@@ -1,3 +1,4 @@
+"""Test the client-side checkpoint and receipt gate with local stand-ins for exchange results."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from nids_ml.adapters.swarm import batch_client
 
 
 class RoundCompletionTests(unittest.TestCase):
+    """Check that completion is reported only after the client verifies its restored global checkpoint."""
     def test_training_witness_rejects_duplicate_rows_even_with_correct_count(self):
         reader = SimpleNamespace(budget=None, batches=lambda *a, **k: (row for row in [
             {'sample_id': [9, 9], 'y': np.zeros((2, 1))},
@@ -69,6 +71,7 @@ class RoundCompletionTests(unittest.TestCase):
         self.assertLess(names.index('evaluate'), names.index('send_receipt'))
 
     def test_checkpoint_prediction_mismatch_blocks_receipt(self):
+        """Reject completion when checkpoint restore changes the model's inference scores."""
         with self.assertRaisesRegex(ValueError, 'CHECKPOINT_RESTORE'):
             self.run_round(parity=.01)
         self.calls.send_receipt.assert_not_called()

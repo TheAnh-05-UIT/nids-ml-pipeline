@@ -4,7 +4,7 @@ Gắn scenario đã duyệt với nhãn nhị phân và split gốc bằng check
 from dataclasses import asdict,dataclass
 import hashlib
 import ipaddress
-from pathlib import Path,PurePosixPath
+from pathlib import PurePosixPath
 import re
 
 from nids_ml.flows.mapped import require
@@ -21,9 +21,11 @@ ID=re.compile('[a-z0-9][a-z0-9._-]{0,63}')
 
 
 def load_policy(path,expected_sha256):
+    """Verify the policy digest and validate capture identities, scenario labels, and official split assignments."""
     path=regular_file(path)
     require(path.stat().st_size<=32768,'SCENARIO_POLICY_BYTE_CAP')
-    data=path.read_bytes();digest=hashlib.sha256(data).hexdigest()
+    data=path.read_bytes()
+    digest=hashlib.sha256(data).hexdigest()
     require(type(expected_sha256) is str and HEX.fullmatch(expected_sha256)
             and digest==expected_sha256,'SCENARIO_POLICY_SHA256')
     policy=strict_json(data)
@@ -39,7 +41,9 @@ def load_policy(path,expected_sha256):
             and all(type(approval[k]) is str and 1<=len(approval[k])<=512 for k in ('record_id','evidence')),
             'SCENARIO_APPROVAL_REQUIRED')
     require(type(policy['sources']) is list and 1<=len(policy['sources'])<=6,'SCENARIO_SOURCE_LIST')
-    ids=set();hashes=set()
+    ids=set()
+    hashes=set()
+
     for rule in policy['sources']:
         require(type(rule) is dict and set(rule)=={'source_id','file_name','sha256','size_bytes','records',
                 'publisher_split','y','attack_type','max_lateness_ns'},'SCENARIO_RULE_FIELDS')
@@ -58,11 +62,14 @@ def load_policy(path,expected_sha256):
                 'SCENARIO_LABEL_OR_SPLIT')
         require(type(rule['max_lateness_ns']) is int and 0<=rule['max_lateness_ns']<=60*10**9,
                 'SCENARIO_LATENESS')
-        ids.add(rule['source_id']);hashes.add(rule['sha256'])
+        ids.add(rule['source_id'])
+        hashes.add(rule['sha256'])
+
     return policy,digest
 
 
 def select_source(policy,source_id):
+    """Resolve the requested source rule from the verified scenario policy."""
     rows=[s for s in policy['sources'] if s['source_id']==source_id]
     require(len(rows)==1,'SOURCE_NOT_IN_APPROVED_SCENARIO_POLICY')
     return rows[0]
@@ -70,9 +77,7 @@ def select_source(policy,source_id):
 
 @dataclass(frozen=True)
 class ScenarioStreamingLimits(StreamingLimits):
-    """Separate export budget; legacy/pilot limits remain unchanged.
-    Budget export riêng; không nới các giới hạn pilot hoặc legacy.
-    """
+    """Define the resource limits permitted for the scenario labeling path."""
     max_heap_packets:int=32768
     min_free_bytes:int=1024**3
     timeout_seconds:int=43200
@@ -90,9 +95,7 @@ class ScenarioStreamingLimits(StreamingLimits):
 
 @dataclass(frozen=True)
 class ConnectTrainStreamingLimits(ScenarioStreamingLimits):
-    """Keep Connect train scratch within 128 MiB and match the explicit 18-hour decoder.
-    Giới hạn scratch Connect train, giữ timeout đồng bộ với decoder riêng.
-    """
+    """Define the dedicated streaming budget for the MQTT Connect training capture."""
     sqlite_bytes:int=128*1024**2
     timeout_seconds:int=64800
 
@@ -100,12 +103,14 @@ class ConnectTrainStreamingLimits(ScenarioStreamingLimits):
         require(type(self.sqlite_bytes) is int and self.sqlite_bytes==128*1024**2
                 and type(self.timeout_seconds) is int and self.timeout_seconds==64800,
                 'CONNECT_TRAIN_FIXED_SPOOL_BUDGET')
-        values=asdict(self);values.update(sqlite_bytes=256*1024**2,timeout_seconds=43200)
+        values=asdict(self)
+        values.update(sqlite_bytes=256*1024**2,timeout_seconds=43200)
         ScenarioStreamingLimits(**values).validate()
         return self
 
 
 def label_tensor(tensor,policy,policy_sha,rule):
+    """Apply the verified scenario rule to an eligible tensor without changing its feature bytes."""
     core=tensor.metadata
     require(tensor.shape==(20,11,1) and len(tensor.tensor_bytes)==880,'SCENARIO_TENSOR_SHAPE')
     require(core['full_window_complete'] is True and core['input_kind']=='decoded_pcap'
@@ -120,7 +125,9 @@ def label_tensor(tensor,policy,policy_sha,rule):
     require(core['configuration_sha256']==hashlib.sha256(canonical_bytes(config)).hexdigest()
             and core['profile']=='flow-cnn-n20-t10'
             and core['normalization_version']==config['normalization_version'],'SCENARIO_FEATURE_CONTRACT')
-    count=core['real_packet_count'];retained=core['retained_packet_count'];positions=core['retained_ordinals']
+    count=core['real_packet_count']
+    retained=core['retained_packet_count']
+    positions=core['retained_ordinals']
     require(type(count) is int and 1<=count<=rule['records'] and type(retained) is int
             and retained==min(count,20) and type(positions) is list and len(positions)==retained
             and len(set(positions))==retained
@@ -134,7 +141,9 @@ def label_tensor(tensor,policy,policy_sha,rule):
     require(type(core['real_packet_mask']) is list and len(core['real_packet_mask'])==20
             and all(type(v) is bool for v in core['real_packet_mask'])
             and core['real_packet_mask']==[i<retained for i in range(20)],'SCENARIO_PADDING_MASK')
-    anchor=core['anchor_timestamp_ns'];first=core['first_timestamp_ns'];last=core['last_timestamp_ns']
+    anchor=core['anchor_timestamp_ns']
+    first=core['first_timestamp_ns']
+    last=core['last_timestamp_ns']
     require(all(type(v) is int and 0<=v<2**63 for v in (anchor,first,last))
             and anchor<=first<=last<=anchor+10000000000
             and core['nominal_end_timestamp_ns']==anchor+10000000000
@@ -151,6 +160,7 @@ def label_tensor(tensor,policy,policy_sha,rule):
     # Parent dataset identity crosses capture/train/test boundaries deliberately.
     # Group dùng dataset cha, không dùng nhãn/capture để che overlap train/test.
     group=hashlib.sha256((policy['dataset_id']+'\0'+key).encode()).hexdigest()
+
     return dict(core=core,group_id=group,y=rule['y'],attack_type=rule['attack_type'],
         tensor_sha256=hashlib.sha256(tensor.tensor_bytes).hexdigest(),
         label_provenance=PROVENANCE,independent_ground_truth_verified=False,

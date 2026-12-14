@@ -12,10 +12,13 @@ from nids_ml.labeling.fixtures import read_fixture_json
 
 
 def main(argv=None):
+    """Expose schema checks and bounded synthetic flow extraction through the command line."""
     parser=argparse.ArgumentParser(description='Synthetic packet-to-flow validation only; no PCAP input/training.')
     sub=parser.add_subparsers(dest='command',required=True)
-    schema=sub.add_parser('schema');schema.add_argument('--check')
-    validate=sub.add_parser('validate');validate.add_argument('--fixture',required=True)
+    schema=sub.add_parser('schema')
+    schema.add_argument('--check')
+    validate=sub.add_parser('validate')
+    validate.add_argument('--fixture',required=True)
     validate.add_argument('--profile',choices=sorted(PROFILES),default='flow-cnn-n20-t10')
     validate.add_argument('--config')
     stream=sub.add_parser('validate-stream',help='Synthetic-only rolling-window core; no real PCAP labels/export')
@@ -24,12 +27,15 @@ def main(argv=None):
     stream.add_argument('--max-lateness-ns',required=True,type=int)
     stream.set_defaults(profile='flow-cnn-n20-t10',config=None)
     args=parser.parse_args(argv)
+
     try:
         if args.command=='schema':
             if args.check:
-                if read_fixture_json(args.check)!=PACKET_SCHEMA:raise ValueError('Packet schema differs from runtime')
+                if read_fixture_json(args.check)!=PACKET_SCHEMA:
+                    raise ValueError('Packet schema differs from runtime')
                 output=dict(status='PASS_SCHEMA')
-            else:output=PACKET_SCHEMA
+            else:
+                output=PACKET_SCHEMA
         else:
             fixture=read_fixture_json(args.fixture)
             fields={'kind','capture_fixture_text','capture','input_complete','packets'}
@@ -43,7 +49,8 @@ def main(argv=None):
             config=configuration(args.profile)
             if args.config:
                 config=validate_configuration(read_fixture_json(args.config))
-                if config['profile']!=args.profile:raise ValueError('Profile/config mismatch')
+                if config['profile']!=args.profile:
+                    raise ValueError('Profile/config mismatch')
             if args.command=='validate-stream':
                 from nids_ml.flows.streaming import WindowSpool
                 extractor=WindowSpool(ctx,args.scratch,max_lateness_ns=args.max_lateness_ns,
@@ -66,4 +73,5 @@ def main(argv=None):
         return 2
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    raise SystemExit(main())

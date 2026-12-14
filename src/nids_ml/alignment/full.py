@@ -6,7 +6,6 @@ import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
-import json
 import os
 from pathlib import Path, PureWindowsPath
 import queue
@@ -26,6 +25,7 @@ from nids_ml.pcap.decoder import file_sha256,file_signature,process_rss,regular_
 
 @dataclass(frozen=True)
 class FullAuditLimits:
+    """Bound records, elapsed time, and working storage for a full candidate-alignment audit."""
     record_cap:int=250000
     sqlite_mib:int=512
     scratch_mib:int=1024
@@ -47,152 +47,237 @@ class FullAuditLimits:
 
 class Budget:
     """Sampled disk/RSS abort thresholds, không giả là hard OS limits."""
+
     def __init__(self,path,limits):
-        self.path=Path(path);self.limits=limits.validate();self.started=time.monotonic()
-        self.last=0;self.error=None;self.peak_scratch=0;self.peak_python_rss=0
+        self.path=Path(path)
+        self.limits=limits.validate()
+        self.started=time.monotonic()
+        self.last=0
+        self.error=None
+        self.peak_scratch=0
+        self.peak_python_rss=0
+
     def check(self,force=False):
         now=time.monotonic()
-        if not force and now-self.last<.25:return
+        if not force and now-self.last<.25:
+            return
         self.last=now
-        if now-self.started>self.limits.timeout_seconds:raise AlignmentError('FULL_AUDIT_TIMEOUT')
+        if now-self.started>self.limits.timeout_seconds:
+            raise AlignmentError('FULL_AUDIT_TIMEOUT')
+
         size=sum(p.stat().st_size for p in self.path.rglob('*') if p.is_file())
         self.peak_scratch=max(self.peak_scratch,size)
-        if size>self.limits.scratch_mib*1048576:raise AlignmentError('SCRATCH_ABORT_THRESHOLD')
+        if size>self.limits.scratch_mib*1048576:
+            raise AlignmentError('SCRATCH_ABORT_THRESHOLD')
         if shutil.disk_usage(self.path).free<self.limits.min_free_mib*1048576:
             raise AlignmentError('DISK_FREE_HEADROOM')
+
         rss=process_rss(os.getpid())
         if rss is not None:
             self.peak_python_rss=max(self.peak_python_rss,rss)
-            if rss>self.limits.python_rss_mib*1048576:raise AlignmentError('PYTHON_RSS_ABORT_THRESHOLD')
+            if rss>self.limits.python_rss_mib*1048576:
+                raise AlignmentError('PYTHON_RSS_ABORT_THRESHOLD')
+
     def sqlite_progress(self):
-        try:self.check();return 0
-        except (ValueError,OSError) as error:self.error=str(error);return 1
+        try:
+            self.check()
+            return 0
+        except (ValueError,OSError) as error:
+            self.error=str(error)
+            return 1
 
 
 def verified_source(manifest,workspace,*,raw_root=None):
-    if set(manifest)!={'path','sha256','size_bytes'}:raise AlignmentError('SOURCE_MANIFEST_KEYS')
+    if set(manifest)!={'path','sha256','size_bytes'}:
+        raise AlignmentError('SOURCE_MANIFEST_KEYS')
     value=manifest['path']
     if (type(value) is not str or '\\' in value or ':' in value or '\0' in value
             or any(part in ('','.','..') or part.endswith((' ','.')) or PureWindowsPath(part).is_reserved()
                    for part in value.split('/'))):
         raise AlignmentError('SOURCE_RELATIVE_PATH')
+
     parts=value.split('/')
     if parts[:2]!=['data','raw'] or len(parts)<3:
         raise AlignmentError('SOURCE_OUTSIDE_RAW')
     root=Path(workspace).absolute()/'data/raw' if raw_root is None else Path(raw_root)
     if raw_root is not None and (not root.is_absolute() or '..' in root.parts or not root.is_dir()):
         raise AlignmentError('ABSOLUTE_RAW_ROOT_DIRECTORY_REQUIRED')
+
     path=regular_file(root.joinpath(*parts[2:]))
     for component in (path,*path.parents):
         if getattr(component.lstat(),'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise AlignmentError('RAW_SOURCE_REPARSE_POINT')
-    if not path.resolve().is_relative_to(root.resolve()):raise AlignmentError('SOURCE_OUTSIDE_RAW')
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise AlignmentError('SOURCE_OUTSIDE_RAW')
+
     signature=file_signature(path)
     if signature[2]!=manifest['size_bytes'] or file_sha256(path)!=manifest['sha256']:
         raise AlignmentError('SOURCE_IDENTITY_MISMATCH')
-    if file_signature(path)!=signature:raise AlignmentError('SOURCE_CHANGED_DURING_HASH')
+    if file_signature(path)!=signature:
+        raise AlignmentError('SOURCE_CHANGED_DURING_HASH')
     return path,signature
 
 
 class FieldStream:
     """Sở hữu một TShark child; stdout queue2×8192, stderr tail64KiB."""
+
     def __init__(self,command,budget,*,fields=SCALAR_FIELDS,session_reset_packets=None):
         if type(fields) is not tuple or fields not in (SCALAR_FIELDS,AUDIT_SCALAR_FIELDS):
             raise AlignmentError('UNAPPROVED_FULL_SCALAR_FIELDS')
         if session_reset_packets is not None and (
             type(session_reset_packets) is not int or session_reset_packets!=50000 or fields!=AUDIT_SCALAR_FIELDS
-        ):raise AlignmentError('UNAPPROVED_MAPPING_SESSION_RESET')
+        ):
+            raise AlignmentError('UNAPPROVED_MAPPING_SESSION_RESET')
+
         self.fields=fields
         self.session_reset_packets=session_reset_packets
-        self.command=command;self.budget=budget;self.process=None;self.stop=threading.Event()
-        self.queue=queue.Queue(maxsize=2);self.threads=[];self.error=None
-        self.stderr=bytearray();self.stderr_total=0;self.total=0;self.peak_child_rss=0;self.complete=False
+        self.command=command
+        self.budget=budget
+        self.process=None
+        self.stop=threading.Event()
+        self.queue=queue.Queue(maxsize=2)
+        self.threads=[]
+        self.error=None
+        self.stderr=bytearray()
+        self.stderr_total=0
+        self.total=0
+        self.peak_child_rss=0
+        self.complete=False
+
     def reader(self):
         try:
             while not self.stop.is_set():
                 block=self.process.stdout.read(8192)
                 while not self.stop.is_set():
-                    try:self.queue.put(block,timeout=.1);break
-                    except queue.Full:pass
-                if not block:break
+                    try:
+                        self.queue.put(block,timeout=.1)
+                        break
+                    except queue.Full:
+                        pass
+                if not block:
+                    break
         except (OSError,ValueError):
-            if not self.stop.is_set():self.error='STDOUT_READ_ERROR'
+            if not self.stop.is_set():
+                self.error='STDOUT_READ_ERROR'
+
     def errors(self):
         try:
             while not self.stop.is_set():
                 block=self.process.stderr.read(4096)
-                if not block:break
-                self.stderr_total+=len(block);self.stderr.extend(block);del self.stderr[:-65536]
-                if self.stderr_total>65536:self.error='STDERR_LIMIT';break
+                if not block:
+                    break
+                self.stderr_total+=len(block)
+                self.stderr.extend(block)
+                del self.stderr[:-65536]
+                if self.stderr_total>65536:
+                    self.error='STDERR_LIMIT'
+                    break
         except (OSError,ValueError):
-            if not self.stop.is_set():self.error='STDERR_READ_ERROR'
+            if not self.stop.is_set():
+                self.error='STDERR_READ_ERROR'
+
     def close(self):
         self.stop.set()
-        if self.process is None:return
+        if self.process is None:
+            return
         if self.process.poll() is None:
             self.process.terminate()
-            try:self.process.wait(timeout=5)
+            try:
+                self.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                try:self.process.wait(timeout=5)
-                except subprocess.TimeoutExpired as error:raise AlignmentError('OWNED_CHILD_CLOSE_FAILED') from error
-        for stream in (self.process.stdout,self.process.stderr):stream.close()
-        for thread in self.threads:thread.join(timeout=5)
-        if any(t.is_alive() for t in self.threads):raise AlignmentError('OWNED_READER_CLOSE_FAILED')
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired as error:
+                    raise AlignmentError('OWNED_CHILD_CLOSE_FAILED') from error
+        for stream in (self.process.stdout,self.process.stderr):
+            stream.close()
+        for thread in self.threads:
+            thread.join(timeout=5)
+        if any(t.is_alive() for t in self.threads):
+            raise AlignmentError('OWNED_READER_CLOSE_FAILED')
+
     def rows(self):
-        if self.process is not None:raise AlignmentError('STREAM_NO_REPLAY')
-        buffer=bytearray();previous=0;last_memory=0
+        if self.process is not None:
+            raise AlignmentError('STREAM_NO_REPLAY')
+        buffer=bytearray()
+        previous=0
+        last_memory=0
+
         try:
             self.process=subprocess.Popen(self.command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             self.threads=[threading.Thread(target=self.reader,daemon=True),threading.Thread(target=self.errors,daemon=True)]
-            for thread in self.threads:thread.start()
+            for thread in self.threads:
+                thread.start()
             while True:
                 self.budget.check()
-                if self.error:raise AlignmentError(self.error)
+                if self.error:
+                    raise AlignmentError(self.error)
                 now=time.monotonic()
                 if now-last_memory>.25:
-                    last_memory=now;rss=process_rss(self.process.pid)
+                    last_memory=now
+                    rss=process_rss(self.process.pid)
                     if rss is not None:
                         self.peak_child_rss=max(self.peak_child_rss,rss)
-                        if rss>self.budget.limits.tshark_rss_mib*1048576:raise AlignmentError('TSHARK_RSS_ABORT_THRESHOLD')
-                try:block=self.queue.get(timeout=.1)
-                except queue.Empty:continue
+                        if rss>self.budget.limits.tshark_rss_mib*1048576:
+                            raise AlignmentError('TSHARK_RSS_ABORT_THRESHOLD')
+                try:
+                    block=self.queue.get(timeout=.1)
+                except queue.Empty:
+                    continue
                 self.total+=len(block)
-                if self.total>self.budget.limits.stdout_mib*1048576:raise AlignmentError('FULL_STDOUT_LIMIT')
+                if self.total>self.budget.limits.stdout_mib*1048576:
+                    raise AlignmentError('FULL_STDOUT_LIMIT')
                 buffer.extend(block)
                 while True:
                     newline=buffer.find(b'\n')
-                    if newline<0:break
-                    if newline>65536:raise AlignmentError('SCALAR_LINE_LIMIT')
-                    line=bytes(buffer[:newline]).rstrip(b'\r');del buffer[:newline+1]
+                    if newline<0:
+                        break
+                    if newline>65536:
+                        raise AlignmentError('SCALAR_LINE_LIMIT')
+                    line=bytes(buffer[:newline]).rstrip(b'\r')
+                    del buffer[:newline+1]
                     values=next(csv.reader([line.decode('utf-8')],delimiter='|',quotechar='"',strict=True))
-                    if len(values)!=len(self.fields):raise AlignmentError('SCALAR_WIDTH')
-                    row=dict(zip(self.fields,values));previous+=1
+                    if len(values)!=len(self.fields):
+                        raise AlignmentError('SCALAR_WIDTH')
+                    row=dict(zip(self.fields,values))
+                    previous+=1
                     expected=previous if self.session_reset_packets is None else (previous-1)%self.session_reset_packets+1
                     if previous>self.budget.limits.record_cap or row['frame.number']!=str(expected):
                         raise AlignmentError('SCALAR_ORDINAL_OR_RECORD_CAP')
                     # Return global source order separately; TShark's local field is not rewritten.
                     # Ordinal nguồn là counter toàn capture; giữ nguyên frame.number cục bộ sau reset.
                     yield previous,row
-                if len(buffer)>65536:raise AlignmentError('SCALAR_LINE_LIMIT')
-                if not block:break
-            if buffer:raise AlignmentError('SCALAR_PARTIAL_LINE')
-            try:self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired as error:raise AlignmentError('TSHARK_WAIT_TIMEOUT') from error
-            for thread in self.threads:thread.join(timeout=5)
-            if self.error or any(t.is_alive() for t in self.threads):raise AlignmentError(self.error or 'READER_CLOSE_TIMEOUT')
-            if self.process.returncode!=0:raise AlignmentError('TSHARK_NONZERO_EXIT')
+                if len(buffer)>65536:
+                    raise AlignmentError('SCALAR_LINE_LIMIT')
+                if not block:
+                    break
+            if buffer:
+                raise AlignmentError('SCALAR_PARTIAL_LINE')
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired as error:
+                raise AlignmentError('TSHARK_WAIT_TIMEOUT') from error
+            for thread in self.threads:
+                thread.join(timeout=5)
+            if self.error or any(t.is_alive() for t in self.threads):
+                raise AlignmentError(self.error or 'READER_CLOSE_TIMEOUT')
+            if self.process.returncode!=0:
+                raise AlignmentError('TSHARK_NONZERO_EXIT')
             self.complete=True
-        finally:self.close()
+        finally:
+            self.close()
 
 
 def open_index(path,budget):
-    if path.exists():raise AlignmentError('INDEX_ALREADY_EXISTS')
+    if path.exists():
+        raise AlignmentError('INDEX_ALREADY_EXISTS')
     db=sqlite3.connect(path)
     db.execute('PRAGMA page_size=4096')
     db.execute('PRAGMA max_page_count='+str(budget.limits.sqlite_mib*256))
     db.execute('PRAGMA cache_size=-'+str(budget.limits.cache_mib*1024))
-    db.execute('PRAGMA journal_mode=DELETE');db.execute('PRAGMA temp_store=FILE')
+    db.execute('PRAGMA journal_mode=DELETE')
+    db.execute('PRAGMA temp_store=FILE')
     db.set_progress_handler(budget.sqlite_progress,20000)
     db.executescript('''
         CREATE TABLE p(ord INTEGER PRIMARY KEY,kh BLOB,kj TEXT,ts INTEGER,tod INTEGER,seq INTEGER,reason TEXT);
@@ -202,7 +287,8 @@ def open_index(path,budget):
 
 
 def key_storage(row):
-    if row.key is None:return None,None
+    if row.key is None:
+        return None,None
     raw=canonical_bytes(row.key)
     return hashlib.sha256(raw).digest(),raw.decode('ascii')
 
@@ -214,6 +300,7 @@ def checked_csv_header(lines,reader,required_columns):
         raise AlignmentError('FULL_CSV_HEADER') from None
     if len(header)!=63 or len(set(header))!=len(header):
         raise AlignmentError('FULL_CSV_HEADER')
+
     missing=sorted(set(required_columns)-set(header))
     if missing:
         raise AlignmentError('FULL_CSV_REQUIRED_COLUMNS:'+','.join(missing))
@@ -222,46 +309,69 @@ def checked_csv_header(lines,reader,required_columns):
 
 def ingest_csv(db,path,source_sha,budget,progress=None,*,record_factory=make_record,key_encoder=key_storage,
                required_columns=()):
-    old=csv.field_size_limit(1048576);counts=Counter();previous=None;regressions=0
+    old=csv.field_size_limit(1048576)
+    counts=Counter()
+    previous=None
+    regressions=0
     try:
         with path.open(encoding='utf-8-sig',newline='') as file:
-            lines=BoundedLines(file,1048576);reader=csv.reader(lines,strict=True)
+            lines=BoundedLines(file,1048576)
+            reader=csv.reader(lines,strict=True)
             header=checked_csv_header(lines,reader,required_columns)
             ordinal=0
             while True:
-                try:values=lines.record(reader)
-                except StopIteration:break
+                try:
+                    values=lines.record(reader)
+                except StopIteration:
+                    break
                 ordinal+=1
                 if ordinal>budget.limits.record_cap or len(values)!=len(header):
                     raise AlignmentError(f'FULL_CSV_COUNT_OR_WIDTH:ordinal={ordinal}:width={len(values)}')
-                item=dict(zip(header,values));row=record_factory(item,source_sha256=source_sha,ordinal=ordinal,kind='csv',ordinal_ceiling=budget.limits.record_cap)
+                item=dict(zip(header,values))
+                row=record_factory(item,source_sha256=source_sha,ordinal=ordinal,kind='csv',ordinal_ceiling=budget.limits.record_cap)
                 kh,kj=key_encoder(row)
                 label,kind=item.get('Attack_label',''),item.get('Attack_type','')
-                if len(label)>128 or len(kind)>128:raise AlignmentError('LABEL_TOKEN_LIMIT')
+                if len(label)>128 or len(kind)>128:
+                    raise AlignmentError('LABEL_TOKEN_LIMIT')
                 db.execute('INSERT INTO c VALUES(?,?,?,?,?,?,?,?,?)',
                     (ordinal,kh,kj,row.time_of_day_ns,row.year,row.relative_seq,row.reason,label,kind))
                 counts[row.reason or 'KEY_AVAILABLE']+=1
                 if row.time_of_day_ns is not None:
-                    if previous is not None and row.time_of_day_ns<previous:regressions+=1
+                    if previous is not None and row.time_of_day_ns<previous:
+                        regressions+=1
                     previous=row.time_of_day_ns
-                if ordinal%1024==0:db.commit();budget.check()
-                if progress and ordinal%20000==0:progress('csv',ordinal)
+                if ordinal%1024==0:
+                    db.commit()
+                    budget.check()
+                if progress and ordinal%20000==0:
+                    progress('csv',ordinal)
             db.commit()
             return dict(rows=ordinal,keys=dict(counts),time_of_day_regressions=regressions,full_scan=True)
-    finally:csv.field_size_limit(old)
+    finally:
+        csv.field_size_limit(old)
 
 
 def ingest_pcap(db,stream,source_sha,budget,progress=None,*,record_factory=make_record,key_encoder=key_storage,
                 key_available='TCP_KEY_AVAILABLE'):
-    previous=None;regressions=0;counts=Counter();count=0
+    previous=None
+    regressions=0
+    counts=Counter()
+    count=0
     for ordinal,item in stream.rows():
         row=record_factory(item,source_sha256=source_sha,ordinal=ordinal,kind='pcap',ordinal_ceiling=budget.limits.record_cap)
         kh,kj=key_encoder(row)
         db.execute('INSERT INTO p VALUES(?,?,?,?,?,?,?)',(ordinal,kh,kj,row.timestamp_ns,row.time_of_day_ns,row.relative_seq,row.reason))
-        if previous is not None and row.timestamp_ns<previous:regressions+=1
-        previous=row.timestamp_ns;count=ordinal;counts[row.reason or key_available]+=1
-        if count%1024==0:db.commit();budget.check()
-        if progress and count%20000==0:progress('pcap',count)
+        if previous is not None and row.timestamp_ns<previous:
+            regressions+=1
+        previous=row.timestamp_ns
+        count=ordinal
+        counts[row.reason or key_available]+=1
+        if count%1024==0:
+            db.commit()
+            budget.check()
+        if progress and count%20000==0:
+            progress('pcap',count)
+
     db.commit()
     return dict(records=count,keys=dict(counts),timestamp_regressions=regressions,full_scan=stream.complete)
 
@@ -382,6 +492,7 @@ def build_matches(db,*,compact=False):
     db.commit()
     result=dict(content_counts=content_summary['counts'] if compact else status_counts(db,'content'),
                 time_counts=status_counts(db,'witnessed'),clock=clock)
+
     for table in ('content','witnessed'):
         if compact and table=='content':
             result[table+'_CSV_without_unique_pair']=content_summary['without_unique']

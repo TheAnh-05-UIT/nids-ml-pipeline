@@ -33,6 +33,7 @@ def authorized_rows(db):
 
 
 class CloudShardReader(shards.FlowShardReader):
+    """Read only the approved pilot shard layout and reject extra HDF5 metadata."""
     format = SOURCE
     completion_status = STATUS
     layout = LAYOUT

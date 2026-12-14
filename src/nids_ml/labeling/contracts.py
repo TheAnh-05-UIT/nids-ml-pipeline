@@ -12,10 +12,11 @@ MAX_JSON_BYTES = 1048576
 
 
 class ContractError(ValueError):
-    """Dừng an toàn khi contract, identity hoặc approval không hợp lệ."""
+    """Report JSON or label evidence that violates a declared contract."""
 
 
 def canonical_bytes(value):
+    """Encode stable UTF-8 JSON for checksums and comparisons across label artifacts."""
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True,
                       allow_nan=False).encode('utf-8')
 
@@ -26,11 +27,13 @@ def digest_bytes(value):
 
 def rule_digest(value):
     # Approval nằm ngoài nội dung được duyệt để không tạo vòng hash tự tham chiếu.
+    """Hash rule content independently of its claimed digest field."""
     return digest_bytes(canonical_bytes({k:v for k,v in value.items()
                                         if k not in ('approval','rule_set_sha256')}))
 
 
 def strict_json(data):
+    """Decode JSON with duplicate object keys and nonfinite numeric constants rejected."""
     if type(data) is not bytes or len(data) > MAX_JSON_BYTES:
         raise ContractError('JSON must be bytes, at most 1 MiB')
     def unique(pairs):
@@ -114,6 +117,7 @@ PACKET_SCHEMA = obj(dict(capture_id=ID, capture_sha256=SHA, capture_size_bytes=i
 
 
 def structural(value, schema):
+    """Validate the value against the supported local schema rules before accepting a label artifact."""
     try:
         validate_schema(value, schema)
     except (ValueError, TypeError, RecursionError) as error:

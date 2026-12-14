@@ -11,6 +11,7 @@ from nids_ml.labeling.contracts import (PACKET_SCHEMA, RULE_SCHEMA, ContractErro
 
 
 class Label(Enum):
+    """Represent explicit label states for real packets and generated padding."""
     VERIFIED_BENIGN = 0
     VERIFIED_DDOS = 1
     UNKNOWN = 'UNKNOWN'
@@ -19,6 +20,7 @@ class Label(Enum):
 
 @dataclass(frozen=True)
 class PacketDecision:
+    """Carry a packet label with the source evidence and scope needed for window aggregation."""
     label: Label
     reasons: tuple[str, ...]
     rule_ids: tuple[str, ...] = ()
@@ -62,6 +64,7 @@ class LabelResolver:
 
     def __init__(self, rule_set, evidence_documents, approval_document):
         # Sao chép qua JSON trước khi validate; caller không thể sửa rules sau đó.
+        """Validate the authorized rules and their evidence before labeling any packets."""
         data = strict_json(canonical_bytes(rule_set))
         structural(data, RULE_SCHEMA)
         if data['rule_set_sha256'] != rule_digest(data):
@@ -69,6 +72,7 @@ class LabelResolver:
         approval = data['approval']
         if type(approval_document) is not bytes or digest_bytes(approval_document) != approval['record_sha256']:
             raise ContractError('Missing or mismatched approval document')
+
         record = strict_json(approval_document)
         expected = {k:v for k,v in approval.items() if k!='record_sha256'}
         if record != expected or approval['approved_rule_set_sha256'] != data['rule_set_sha256']:
@@ -76,6 +80,7 @@ class LabelResolver:
         evidences = {x['evidence_id']:x for x in data['evidence']}
         if len(evidences)!=len(data['evidence']) or type(evidence_documents) is not dict or set(evidence_documents)!=set(evidences):
             raise ContractError('Missing, duplicate or extra evidence documents')
+
         for key, item in evidences.items():
             blob = evidence_documents[key]
             if type(blob) is not bytes or not blob or len(blob)>1048576 or digest_bytes(blob)!=item['sha256']:
@@ -83,6 +88,7 @@ class LabelResolver:
         segments = {x['segment_id']:x for x in data['capture']['segments']}
         if len(segments)!=len(data['capture']['segments']):
             raise ContractError('Duplicate segment ID')
+
         ordered = sorted(segments.values(),key=lambda x:x['ordinal_start'])
         end = 0
         for segment in ordered:
@@ -91,6 +97,7 @@ class LabelResolver:
             end = segment['ordinal_end']
         if len({x['rule_id'] for x in data['rules']})!=len(data['rules']):
             raise ContractError('Duplicate rule ID')
+
         for rule in data['rules']:
             self._validate_rule(rule, segments, evidences)
         self._data = data
@@ -98,11 +105,13 @@ class LabelResolver:
 
     @staticmethod
     def _validate_rule(rule, segments, evidences):
+        """Reject rules whose selector or evidence lies outside the approved capture segment."""
         segment = segments.get(rule['segment_id'])
         if not segment or rule['run_id']!=segment['run_id']:
             raise ContractError('Unknown segment/run identity')
         if rule['interval']['start_ns']>=rule['interval']['end_ns']:
             raise ContractError('Empty or reversed interval')
+
         refs = rule['evidence_ids']+rule['response_evidence_ids']
         if any(ref not in evidences for ref in refs):
             raise ContractError('Unknown evidence reference')
@@ -133,6 +142,7 @@ class LabelResolver:
         return self._data['rule_set_sha256']
 
     def resolve(self, packet):
+        """Resolve the packet against admitted rules and preserve unknown or conflicting outcomes."""
         structural(packet, PACKET_SCHEMA)
         capture = self._data['capture']
         if (packet['capture_sha256'],packet['capture_size_bytes'],packet['capture_id'])!=(capture['sha256'],capture['size_bytes'],capture['capture_id']):
@@ -140,6 +150,7 @@ class LabelResolver:
         segment = self._segments.get(packet['segment_id'])
         if not segment or segment['run_id']!=packet['run_id'] or not segment['ordinal_start']<=packet['ordinal']<=segment['ordinal_end']:
             raise ContractError('Packet segment/run/ordinal mismatch')
+
         src,dst=address(packet['src_ip']),address(packet['dst_ip'])
         endpoints = tuple(sorted(((str(src),packet['src_port']),(str(dst),packet['dst_port']))))
         identity=(capture['sha256'],packet['capture_id'],packet['segment_id'],packet['run_id'],packet['protocol'],endpoints,
@@ -147,6 +158,7 @@ class LabelResolver:
         time = packet['timestamp_ns']+segment['clock']['offset_ns']
         if not 0<=time<=2**63-1:
             raise ContractError('Corrected timestamp outside supported range')
+
         def decision(label, reasons, rules=(), refs=()):
             return PacketDecision(label,tuple(sorted(reasons)),tuple(sorted(rules)),tuple(sorted(refs)),
                                   identity,packet['ordinal'],time)
@@ -160,6 +172,7 @@ class LabelResolver:
             raise ContractError('ICMP metadata on a non-ICMP packet')
         if packet['http_method']!='NONE' and packet['application']!='HTTP':
             raise ContractError('HTTP method without HTTP application evidence')
+
         labels, matched, refs = set(),set(),set()
         uncertain=False
         for rule in self._data['rules']:
@@ -183,7 +196,8 @@ class LabelResolver:
             start,end=rule['interval']['start_ns'],rule['interval']['end_ns']
             if hi<start or lo>=end:
                 continue
-            matched.add(rule['rule_id']);refs.update(rule['evidence_ids'])
+            matched.add(rule['rule_id'])
+            refs.update(rule['evidence_ids'])
             if reverse:
                 refs.update(rule['response_evidence_ids'])
             if lo<start or hi>=end:
@@ -200,6 +214,7 @@ class LabelResolver:
 
 
 def strict_label(counts):
+    """Return a usable known label only when the real decisions are homogeneous."""
     if not sum(counts.values()):
         return None
     if counts[Label.MIXED] or counts[Label.VERIFIED_BENIGN] and counts[Label.VERIFIED_DDOS]:
@@ -211,6 +226,7 @@ def strict_label(counts):
 
 @dataclass(frozen=True)
 class WindowDecision:
+    """Describe both the full-window decision and the decision for the retained tensor rows."""
     full_window_label: Label | None
     retained_fragment_label: Label | None
     status: str
@@ -236,13 +252,14 @@ class WindowDecision:
 
 
 def aggregate_window(decisions, *, full_window_complete, max_packets=20):
-    """Chỉ tổng hợp một window được caller cung cấp; không chia flow/time windows."""
+    """Combine packet decisions over the complete window, preserving the distinction between retained and overflow rows."""
     if type(full_window_complete) is not bool or type(max_packets) is not int or max_packets!=20:
         raise ContractError('Explicit completeness and n=20 required')
     full, retained = Counter(),Counter()
     real=padding=0
     identity=previous=None
     regression=retained_regression=False
+
     for index,item in enumerate(decisions):
         if index>=100000:
             raise ContractError('Window decision budget exceeded')
@@ -268,9 +285,11 @@ def aggregate_window(decisions, *, full_window_complete, max_packets=20):
         full[item.label]+=1
         if real<max_packets:
             retained[item.label]+=1
-        real+=1;previous=item
+        real+=1
+        previous=item
     if not real:
         return WindowDecision(None,None,'REJECT_EMPTY',('NO_REAL_PACKETS',),0,0,padding,full_window_complete)
+
     full_label,retained_label=strict_label(full),strict_label(retained)
     reasons=[]
     if not full_window_complete:
@@ -288,5 +307,6 @@ def aggregate_window(decisions, *, full_window_complete, max_packets=20):
     if full_label in (Label.UNKNOWN,Label.MIXED):
         reasons.append('UNVERIFIED_OR_MIXED_WINDOW')
     eligible=(not reasons and full_label in (Label.VERIFIED_BENIGN,Label.VERIFIED_DDOS))
+
     return WindowDecision(full_label,retained_label,'ACCEPT' if eligible else 'QUARANTINE',
                           tuple(sorted(reasons)),real,min(real,max_packets),padding,full_window_complete)

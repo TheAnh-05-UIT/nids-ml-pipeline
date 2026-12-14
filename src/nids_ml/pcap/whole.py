@@ -12,9 +12,7 @@ LARGE_MEMORY_RESERVE_BYTES=1024**3
 
 
 def available_memory_bytes():
-    """Read Linux MemAvailable; reject unsupported or missing memory probes.
-    Đọc RAM khả dụng của host Linux; không đoán RAM khi thiếu thông tin.
-    """
+    """Read the host's available physical memory for the large-capture preflight."""
     if not sys_platform_linux():
         raise DecoderError('LARGE_MEMORY_PROFILE_REQUIRES_LINUX_MEMORY_PROBE')
     try:
@@ -30,6 +28,7 @@ def available_memory_bytes():
 
 
 def require_large_memory_start():
+    """Check available host memory before opening a large-capture decoder."""
     available=available_memory_bytes()
     if available<LARGE_MEMORY_START_BYTES:
         raise DecoderError('LARGE_MEMORY_PROFILE_REQUIRES_8_GIB_AVAILABLE')
@@ -38,6 +37,7 @@ def require_large_memory_start():
 
 @dataclass(frozen=True)
 class WholeCaptureLimits(DecodeLimits):
+    """Define whole-capture resource limits with an explicit expected record count."""
     stdout_bytes:int=4*1024**3
     timeout_seconds:float=900.0
     python_rss_bytes:int=256*1048576
@@ -48,28 +48,34 @@ class WholeCaptureLimits(DecodeLimits):
         # Only the declared whole-capture profile expands the legacy prefix limits.
         # Chỉ profile whole-capture tường minh mới dùng budget khác prefix cũ.
         expected=WholeCaptureLimits()
+
         for name in self.__dataclass_fields__:
-            if name=='packet_count':continue
+            if name=='packet_count':
+                continue
             actual=getattr(self,name)
             if type(actual) is not type(getattr(expected,name)) or actual!=getattr(expected,name):
                 raise DecoderError('UNAPPROVED_WHOLE_CAPTURE_LIMIT:'+name)
+
         return self
 
 
 class WholeCaptureDecoder(TSharkDecoder):
+    """Require decoder EOF and agreement with the expected capture inventory."""
     maximum_records=250000
     limits_type=WholeCaptureLimits
 
     def __init__(self,source,*,expected_records,**kwargs):
         if type(expected_records) is not int or not 1<=expected_records<=self.maximum_records:
             raise DecoderError('WHOLE_CAPTURE_EXPECTED_COUNT')
-        if 'limits' in kwargs:raise DecoderError('WHOLE_CAPTURE_FIXED_LIMITS')
+        if 'limits' in kwargs:
+            raise DecoderError('WHOLE_CAPTURE_FIXED_LIMITS')
         self.expected_records=expected_records
         # One extra slot distinguishes actual EOF from a count-limited prefix.
         # Dư một slot để phân biệt EOF thật với việc cắt đúng packet count.
         super().__init__(source,limits=self.limits_type(packet_count=expected_records+1),**kwargs)
 
     def records(self):
+        """Decode through end of file and verify the pinned record count and capture identity."""
         iterator=super().records()
         try:
             for record in iterator:
@@ -83,22 +89,25 @@ class WholeCaptureDecoder(TSharkDecoder):
                 raise DecoderError('WHOLE_CAPTURE_SOURCE_CHANGED')
             if file_sha256(self.executable)!=self.executable_sha256:
                 raise DecoderError('WHOLE_CAPTURE_EXECUTABLE_CHANGED')
-            self.status='COMPLETE_WHOLE_CAPTURE';self.stats['source_complete']=True
+            self.status='COMPLETE_WHOLE_CAPTURE'
+            self.stats['source_complete']=True
         except GeneratorExit:
             iterator.close()
-            self.status='ABORTED';self.stats['source_complete']=False;raise
+            self.status='ABORTED'
+            self.stats['source_complete']=False
+            raise
         except Exception:
             iterator.close()
-            self.status='FAILED';self.stats['source_complete']=False;raise
+            self.status='FAILED'
+            self.stats['source_complete']=False
+            raise
         finally:
             iterator.close()
 
 
 @dataclass(frozen=True)
 class LargeFlowDecodeLimits(WholeCaptureLimits):
-    """Continuous decoding keeps TCP state; no session resets or packet filtering.
-    Decode liên tục giữ TCP state, budget riêng không nới profile prefix/pilot cũ.
-    """
+    """Define the limits admitted for the large flow-preparation path."""
     stdout_bytes:int=32*1024**3
     timeout_seconds:float=7200.0
     python_rss_bytes:int=384*1048576
@@ -112,6 +121,7 @@ class LargeFlowDecodeLimits(WholeCaptureLimits):
             if name!='packet_count' and (type(getattr(self,name)) is not type(getattr(expected,name))
                                         or getattr(self,name)!=getattr(expected,name)):
                 raise DecoderError('UNAPPROVED_LARGE_FLOW_LIMIT:'+name)
+
         return self
 
 
@@ -141,6 +151,7 @@ class LargeMemoryFlowDecodeLimits(LargeFlowDecodeLimits):
             if name!='packet_count' and (type(getattr(self,name)) is not type(getattr(expected,name))
                                         or getattr(self,name)!=getattr(expected,name)):
                 raise DecoderError('UNAPPROVED_LARGE_MEMORY_FLOW_LIMIT:'+name)
+
         return self
 
 
@@ -158,6 +169,7 @@ class LargeMemoryFlowDecoder(LargeFlowDecoder):
         self._last_host_memory_check=None
 
     def _host_memory_guard(self):
+        """Check host memory during decoding so the large policy can fail before exhausting the host."""
         if not self.stats['memory_probe_available']:
             raise DecoderError('LARGE_MEMORY_RSS_PROBE_UNAVAILABLE')
         now=time.monotonic()
@@ -202,11 +214,13 @@ class StreamingDecodeLimits(LargeFlowDecodeLimits):
             if name!='packet_count' and (type(getattr(self,name)) is not type(getattr(expected,name))
                                         or getattr(self,name)!=getattr(expected,name)):
                 raise DecoderError('UNAPPROVED_STREAM_CAPTURE_LIMIT:'+name)
+
         return self
 
 
 @dataclass(frozen=True)
 class StreamingLargeMemoryLimits(StreamingDecodeLimits):
+    """Select the explicit large-memory resource profile for streaming captures."""
     decoder_rss_bytes:int=6*1024**3
 
 
@@ -220,6 +234,7 @@ class StreamingConnectTrainLimits(StreamingDecodeLimits):
 
 
 class _StreamingScope:
+    """Apply an explicit prefix or end-of-file contract to the underlying capture decoder."""
     maximum_records=30000000
     rss_exit_grace_seconds=5.0
 
@@ -237,7 +252,8 @@ class _StreamingScope:
         super().__init__(source,expected_records=expected_records,**kwargs)
         self._stream_host_probe=available is not None
         self._stream_last_host_check=None
-        if available is not None:self.stats['minimum_host_available_bytes']=available
+        if available is not None:
+            self.stats['minimum_host_available_bytes']=available
         if prefix_records is not None:
             self.limits=replace(self.limits,packet_count=prefix_records).validate()
 
@@ -262,6 +278,7 @@ class _StreamingScope:
                     raise DecoderError('STREAM_HOST_MEMORY_BELOW_1_GIB')
 
     def records(self):
+        """Yield records from the admitted capture scope and verify its completion boundary."""
         if self.prefix_records is None:
             yield from super().records()
             return
@@ -278,9 +295,13 @@ class _StreamingScope:
             self.status='COMPLETE_DIAGNOSTIC_PREFIX'
             self.stats['source_complete']=False
         except GeneratorExit:
-            self.status='ABORTED';self.stats['source_complete']=False;raise
+            self.status='ABORTED'
+            self.stats['source_complete']=False
+            raise
         except Exception:
-            self.status='FAILED';self.stats['source_complete']=False;raise
+            self.status='FAILED'
+            self.stats['source_complete']=False
+            raise
         finally:
             iterator.close()
 
@@ -299,20 +320,17 @@ class _StreamingScope:
 
 
 class StreamingCaptureDecoder(_StreamingScope,LargeFlowDecoder):
-    """One source-contiguous process for diagnostic prefixes or explicit full EOF.
-    Một process liên tục: prefix diagnostic hoặc toàn capture với kiểm EOF.
-    """
+    """Stream one admitted capture using the standard whole-flow resource policy."""
     limits_type=StreamingDecodeLimits
 
 
 class StreamingLargeMemoryDecoder(_StreamingScope,LargeMemoryFlowDecoder):
+    """Stream a capture with the explicitly selected larger memory policy."""
     limits_type=StreamingLargeMemoryLimits
 
 
 class StreamingConnectTrainDecoder(StreamingLargeMemoryDecoder):
-    """Keep one continuous TCP state with a 14 GiB start/2 GiB runtime host reserve.
-    Giữ TCP state liên tục; yêu cầu RAM host đủ và fail closed khi thiếu probe.
-    """
+    """Apply the dedicated resource limits for decoding the MQTT Connect training capture."""
     limits_type=StreamingConnectTrainLimits
 
     def __init__(self,*args,**kwargs):

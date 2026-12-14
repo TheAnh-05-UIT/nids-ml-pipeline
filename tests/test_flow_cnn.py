@@ -23,6 +23,7 @@ from nids_ml.cli.flow_cnn import main
 
 
 class ConfigurationTests(unittest.TestCase):
+    """Check the model configuration and checkpoint schema without relying on a training run."""
     def test_both_configurations_checked_in_match_runtime(self):
         for name in PROFILES:
             value=json.loads((ROOT/'configs'/f'{name}.json').read_text())
@@ -69,6 +70,7 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class FrameworkTests(unittest.TestCase):
+    """Exercise CNN input validation, training, inference, and checkpoint restoration on CPU."""
     @classmethod
     def setUpClass(cls):
         try:cls.np,cls.tf=backend()
@@ -154,6 +156,7 @@ class FrameworkTests(unittest.TestCase):
         with self.assertRaises(ModelContractError):inspect_model(m,self.config)
 
     def test_checkpoint_roundtrip_predictions_and_optimizer_reset(self):
+        """Check that checkpoint restore preserves scores and starts Adam with a new state."""
         for name in PROFILES:
             cfg=configuration(name);m=build_model(cfg);x,y=synthetic_batch(cfg);train_step(m,x,y,cfg)
             with tempfile.TemporaryDirectory(prefix='flow-cnn-',dir=RUNS_ROOT) as tmp:

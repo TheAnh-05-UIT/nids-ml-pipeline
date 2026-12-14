@@ -2,6 +2,7 @@
 Tạo job riêng và chạy từng role có duyệt; không Docker/SSH, không thay job pilot cũ.
 """
 import argparse
+import json
 import math
 from pathlib import Path
 import re
@@ -38,6 +39,7 @@ def _digest(value):
 
 
 def validate_pilot_binding(cfg,tensor_sha256):
+    """Check that the job metadata is bound to the same bootstrap tensor digest and pilot memberships."""
     pilot=cfg['pilot']
     require(isinstance(pilot,dict) and set(pilot)=={'mode','pair_id','manifest_sha256','memberships','corpus'}
             and pilot['mode'] in _PILOT_MODE_COUNTS and isinstance(pilot['pair_id'],str)
@@ -57,6 +59,7 @@ def validate_pilot_binding(cfg,tensor_sha256):
 
 
 def pilot_catalog_binding(reader):
+    """Build the dataset and membership binding from a verified partition reader."""
     m=reader.manifest
     require(m['format'] in ('nids-ddos-connection-catalog/1.0.0',cloud_pilot.MEMBER) and m['mode'] in _PILOT_MODE_COUNTS
             and m['seed']==42 and all(s['owner'] is None for s in m['sources']),'PILOT_SHARED_MEMBER')
@@ -70,21 +73,25 @@ def pilot_catalog_binding(reader):
             require(len(entries)==375 and counts==expected and sum(row[3]==0 for row in entries)==125,
                     'PILOT_MEMBERSHIP_COUNTS')
             memberships[peer]=sha(canonical_bytes(entries))
+
     return dict(mode=m['mode'],pair_id=m['pair_id'],manifest_sha256=file_sha256(reader.directory/'manifest.json'),
                 memberships=memberships,corpus=m['audit']['corpus'])
 
 
 def validate_pilot_client(cfg,catalog,workspace,sources):
+    """Verify that local catalog data matches the admitted job and peer before training."""
     reader=PartitionReader(catalog,workspace,sources=sources)
     require(reader.manifest['catalog_id']==cfg['catalog_id'] and pilot_catalog_binding(reader)==cfg['pilot'],
             'PILOT_MEMBERSHIP_MISMATCH')
     for client in (0,1):
         for split in ('train','validation'):
             reader.preflight(split,client)
+
     return reader
 
 
 def load_batch_job(path):
+    """Validate a batch job descriptor before any network or training operation."""
     path=regular_file(path)
     require(path.stat().st_size<=16384,'JOB_CONFIG_SIZE')
     cfg=strict_json(path.read_bytes())
@@ -95,10 +102,13 @@ def load_batch_job(path):
     require(cfg['model_id']==template.identity,'CATALOG_BOUND_MODEL_ID')
     require(isinstance(cfg['peers'],dict) and set(cfg['peers'])==set(PARTICIPANTS),'TWO_PEERS_REQUIRED')
     urls=[cfg['sn_url'],cfg['controller_url'],*cfg['peers'].values()]
-    for url in urls:root_url(url)
+
+    for url in urls:
+        root_url(url)
     require(len(set(urls))==4,'ENDPOINT_CONFLICT')
     require(type(cfg['subset_cap']) is int and 2<=cfg['subset_cap']<=4096
             and cfg['subset_policy']==SUBSET_POLICY,'SUBSET_POLICY')
+
     for key in ('pool_samples','samples'):
         require(isinstance(cfg[key],dict) and set(cfg[key])==set(PARTICIPANTS)
                 and all(type(v) is int and 2<=v<=3500000 for v in cfg[key].values()),'SAMPLE_COUNTS')
@@ -108,28 +118,34 @@ def load_batch_job(path):
             and all(type(v) is int for v in cfg['round_ids']) and cfg['round_ids']==[1,2],'TWO_FRESH_ROUNDS_REQUIRED')
     require(type(cfg['epochs']) is int and 1<=cfg['epochs']<=3 and type(cfg['batch_size']) is int
             and 1<=cfg['batch_size']<=128,'TRAINING_BUDGET')
+
     for key,low,high in [('request_timeout',.05,5),('poll_interval',.05,1),
                          ('round_timeout',5,600),('startup_timeout',5,600)]:
         require(type(cfg[key]) in (float,int) and math.isfinite(cfg[key]) and low<=cfg[key]<=high,'JOB_TIMING:'+key)
     require(isinstance(cfg['initial_sha256'],str) and re.fullmatch('[a-f0-9]{64}',cfg['initial_sha256']), 'JOB_HASH')
     require(isinstance(cfg['initial_weights'],str),'BOOTSTRAP_PATH')
     initial=Path(cfg['initial_weights'])
-    if not initial.is_absolute():initial=path.parent/initial
+    if not initial.is_absolute():
+        initial=path.parent/initial
     raw=read_artifact(initial,template=template)
     header,_,tensor=validate_artifact(raw,template=template)
     require(sha(raw)==cfg['initial_sha256'] and header['training_step']==0,'BOOTSTRAP_HASH_OR_STEP')
-    if 'pilot' in cfg:validate_pilot_binding(cfg,tensor)
+    if 'pilot' in cfg:
+        validate_pilot_binding(cfg,tensor)
     return dict(cfg,initial_weights=str(initial.absolute()))
 
 
 def bootstrap(catalog,workspace,output,urls,*,cap=4096,epochs=1,batch_size=64,round_timeout=600.):
+    """Create the batch job and its initial CNN weights in a new output directory."""
     from nids_ml.training.batched import StreamTrainer
     require(type(cap) is int and 2<=cap<=4096 and type(epochs) is int and 1<=epochs<=3
             and type(batch_size) is int and 1<=batch_size<=128,'BOOTSTRAP_TRAINING_BUDGET')
     require(type(round_timeout) in (float,int) and math.isfinite(round_timeout)
             and 5<=round_timeout<=600,'ROUND_TIMEOUT')
     require(isinstance(urls,dict) and set(urls)=={'sn','sl-a','sl-b','controller'},'BOOTSTRAP_ENDPOINTS')
-    for url in urls.values():root_url(url)
+
+    for url in urls.values():
+        root_url(url)
     require(len(set(urls.values()))==4,'ENDPOINT_CONFLICT')
     reader=PartitionReader(catalog,workspace)
     target=fresh_output(output)
@@ -145,41 +161,56 @@ def bootstrap(catalog,workspace,output,urls,*,cap=4096,epochs=1,batch_size=64,ro
     # Khi lỗi giữ output để review, không ghi đè hoặc tự retry bootstrap.
     target.mkdir()
     raw=encode_weights(StreamTrainer().get_weights(),template=template)
-    with (target/'initial.iutfw').open('xb') as stream:stream.write(raw)
+
+    with (target/'initial.iutfw').open('xb') as stream:
+        stream.write(raw)
     cfg['initial_sha256']=sha(raw)
     write_json(target/'job.json',cfg)
     load_batch_job(target/'job.json')
     result=dict(status='BOOTSTRAPPED',config=str(target/'job.json'),catalog_id=template.catalog_id,
         model_id=template.identity,job_id=cfg['job_id'],initial_sha256=sha(raw),
         pool_samples=pool,per_round_samples=cfg['samples'],subset_policy=SUBSET_POLICY)
-    write_json(target/'manifest.json',result);return result
+    write_json(target/'manifest.json',result)
+    return result
 
 
 def main(argv=None):
+    """Dispatch batch bootstrap, role startup, or verification through the public CLI."""
     parser=argparse.ArgumentParser(description='Catalog-bound NIDS batch Swarm; two rotating subsets, max 4096/client/round. Network requires --execute-approved.')
     commands=parser.add_subparsers(dest='command',required=True)
     setup=commands.add_parser('bootstrap')
-    for key in ('catalog','output','sn-url','sl-a-url','sl-b-url','controller-url'):setup.add_argument('--'+key,required=True)
+    for key in ('catalog','output','sn-url','sl-a-url','sl-b-url','controller-url'):
+        setup.add_argument('--'+key,required=True)
+
     setup.add_argument('--workspace',default=str(Path(__file__).resolve().parents[4]))
     setup.add_argument('--subset-cap',type=int,default=4096)
-    setup.add_argument('--epochs',type=int,default=1);setup.add_argument('--batch-size',type=int,default=64)
+    setup.add_argument('--epochs',type=int,default=1)
+    setup.add_argument('--batch-size',type=int,default=64)
     setup.add_argument('--round-timeout',type=float,default=600.)
     commands.add_parser('validate').add_argument('--config',required=True)
-    verify=commands.add_parser('verify');verify.add_argument('--config',required=True)
-    for key in ('controller','client-a','client-b'):verify.add_argument('--'+key,required=True)
+    verify=commands.add_parser('verify')
+    verify.add_argument('--config',required=True)
+
+    for key in ('controller','client-a','client-b'):
+        verify.add_argument('--'+key,required=True)
     for role in ('sl','client','controller'):
-        sub=commands.add_parser(role);sub.add_argument('--config',required=True)
+        sub=commands.add_parser(role)
+        sub.add_argument('--config',required=True)
         sub.add_argument('--execute-approved',action='store_true')
-        if role in ('sl','client'):sub.add_argument('--peer-id',choices=PARTICIPANTS,required=True)
+        if role in ('sl','client'):
+            sub.add_argument('--peer-id',choices=PARTICIPANTS,required=True)
         if role in ('sl','controller'):
-            sub.add_argument('--bind',default='127.0.0.1');sub.add_argument('--port',type=int,required=True)
-        if role in ('client','controller'):sub.add_argument('--output',required=True)
+            sub.add_argument('--bind',default='127.0.0.1')
+            sub.add_argument('--port',type=int,required=True)
+        if role in ('client','controller'):
+            sub.add_argument('--output',required=True)
         if role=='client':
             sub.add_argument('--catalog',required=True)
             sub.add_argument('--source',action='append',default=[],help='DATASET_SHA256=LOCAL_SHARDS_DIRECTORY')
             sub.add_argument('--workspace',default=str(Path(__file__).resolve().parents[4]))
             sub.add_argument('--skip-test',action='store_true')
             sub.add_argument('--threshold',type=float,default=.5,help='Evaluation threshold only; never changes exchanged weights')
+
     args=parser.parse_args(argv)
     try:
         if args.command=='bootstrap':
@@ -188,7 +219,8 @@ def main(argv=None):
                 dict(sn=args.sn_url,**{'sl-a':args.sl_a_url,'sl-b':args.sl_b_url,'controller':args.controller_url}),
                 cap=args.subset_cap,epochs=args.epochs,batch_size=args.batch_size,round_timeout=args.round_timeout)
         else:
-            cfg=load_batch_job(args.config);template=CatalogTemplate(cfg['catalog_id'])
+            cfg=load_batch_job(args.config)
+            template=CatalogTemplate(cfg['catalog_id'])
             report=dict(status='VALID' if args.command=='validate' else 'DRY_RUN',job_id=cfg['job_id'],
                 model_id=template.identity,catalog_id=cfg['catalog_id'],pool_samples=cfg['pool_samples'],
                 per_round_samples=cfg['samples'],subset_policy=SUBSET_POLICY,network_actions=[])
@@ -221,14 +253,20 @@ def main(argv=None):
                         initialization_started=initialization_started)
                 else:
                     require(type(args.port) is int and 1<=args.port<=65535,'LISTEN_PORT')
-                    if args.command=='controller':report=run_controller(cfg,args.output,args.bind,args.port,template=template)
+                    if args.command=='controller':
+                        report=run_controller(cfg,args.output,args.bind,args.port,template=template)
                     else:
                         stop=threading.Event()
-                        for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,lambda *_:stop.set())
-                        launch_sl(cfg,args.peer_id,args.bind,args.port,stop,template=template);report=dict(status='STOPPED')
-        print(__import__('json').dumps(report,indent=2,allow_nan=False));return 0
+                        for sig in (signal.SIGTERM,signal.SIGINT):
+                            signal.signal(sig,lambda *_:stop.set())
+                        launch_sl(cfg,args.peer_id,args.bind,args.port,stop,template=template)
+                        report=dict(status='STOPPED')
+        print(json.dumps(report,indent=2,allow_nan=False))
+        return 0
     except (ValueError,KeyError,TypeError,OSError,RuntimeError,ImportError) as error:
-        print(__import__('json').dumps(dict(status='FAIL',error=str(error),automatic_retry=False)));return 2
+        print(json.dumps(dict(status='FAIL',error=str(error),automatic_retry=False)))
+        return 2
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    raise SystemExit(main())

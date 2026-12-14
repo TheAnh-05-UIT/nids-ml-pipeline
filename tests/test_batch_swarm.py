@@ -35,6 +35,7 @@ def weights(value=0.):
 
 
 class BatchContractTests(unittest.TestCase):
+    """Check batch job binding and compatibility with the existing exchange service."""
     def setUp(self):
         self.template=CatalogTemplate('sha256:'+'1'*64)
 
@@ -123,6 +124,7 @@ class BatchContractTests(unittest.TestCase):
 
 
 class BatchReaderTests(unittest.TestCase):
+    """Exercise deterministic subset readers, local training, and batch-client round guards."""
     def setUp(self):
         self.fx=fixtures.PartitionTests();self.fx.setUp()
         self.work=self.fx.work
@@ -295,6 +297,7 @@ class BatchReaderTests(unittest.TestCase):
         self.assertEqual(json.loads((output/'client/FAILED.json').read_text())['completed_rounds'],0)
 
     def test_uncertain_update_never_retries_training_or_sends_receipt(self):
+        """Inject an uncertain upload outcome and require the client to stop without training again or reporting completion."""
         from user_tf.exchange import ModelExchangeError
         output,_,cfg=self.setup_job()
         health={'service':'independent-sn','api_version':'1','instance_id':'epoch'}

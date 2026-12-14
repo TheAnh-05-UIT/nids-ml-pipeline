@@ -27,7 +27,7 @@ ROOT_ATTRS={'format':'S32','schema_version':'S16','status':'S16','sample_count':
 
 
 class ExportError(ValueError):
-    """Artifact/label/ordering lỗi thì fail closed, không tự sửa dữ liệu."""
+    """Report a flow artifact that cannot be safely created, published, or read."""
 
 
 def digest(value):
@@ -49,6 +49,7 @@ def backend():
 
 @dataclass(frozen=True)
 class LabelRecord:
+    """Carry a flow label, its provenance, and the evidence required for supervised admission."""
     state:str='UNKNOWN'
     y:int=-1
     supervised_mask:bool=False
@@ -60,6 +61,7 @@ class LabelRecord:
 
 @dataclass(frozen=True)
 class FlowSample:
+    """Pair a flow tensor with its label record for HDF5 validation and export."""
     tensor:FlowTensor
     label:LabelRecord=field(default_factory=LabelRecord)
     extraction_receipt_sha256:str|None=None
@@ -82,13 +84,17 @@ def _manifest(context,profile,label_policy):
 def make_manifest(context,*,synthetic_capture_text,profile='flow-cnn-n20-t10',
                   input_kind='synthetic_fixture',label_policy=None):
     # Không có option bật real mode hoặc tự đọc một đường dẫn PCAP/CSV.
-    if input_kind!='synthetic_fixture':raise ExportError('REAL_DATA_EXPORT_BLOCKED')
-    if not isinstance(context,CaptureContext):raise ExportError('CAPTURE_CONTEXT_REQUIRED')
+    """Bind the capture fixture, extraction profile, and label policy into a storage manifest."""
+    if input_kind!='synthetic_fixture':
+        raise ExportError('REAL_DATA_EXPORT_BLOCKED')
+    if not isinstance(context,CaptureContext):
+        raise ExportError('CAPTURE_CONTEXT_REQUIRED')
     context=CaptureContext.from_dict(context.to_dict())
     if type(synthetic_capture_text) is not str or not 1<=len(synthetic_capture_text.encode('utf-8'))<=4096:
         raise ExportError('BOUNDED_SYNTHETIC_LITERAL_REQUIRED')
     if digest(synthetic_capture_text.encode('utf-8'))!=context.capture_sha256:
         raise ExportError('SYNTHETIC_CAPTURE_HASH_MISMATCH')
+
     policy=dict(UNKNOWN_POLICY) if label_policy is None else label_policy
     if canonical_bytes(policy) not in (canonical_bytes(UNKNOWN_POLICY),canonical_bytes(LABEL_POLICY)):
         raise ExportError('SYNTHETIC_LABEL_POLICY_REQUIRED')
@@ -99,6 +105,7 @@ def make_manifest(context,*,synthetic_capture_text,profile='flow-cnn-n20-t10',
 
 
 def validate_manifest(value):
+    """Require the supported HDF5 schema and fixed extraction configuration."""
     if type(value) is not dict or value.get('input_kind')!='synthetic_fixture':
         raise ExportError('REAL_DATA_EXPORT_BLOCKED')
     try:
@@ -108,13 +115,17 @@ def validate_manifest(value):
         if canonical_bytes(policy) not in (canonical_bytes(UNKNOWN_POLICY),canonical_bytes(LABEL_POLICY)):
             raise ExportError('LABEL_POLICY_MISMATCH')
         expected=_manifest(context,profile,policy)
-        if canonical_bytes(value)!=canonical_bytes(expected):raise ExportError('MANIFEST_SCHEMA_OR_POLICY_MISMATCH')
-        if len(canonical_bytes(value))>JSON_BYTES:raise ExportError('MANIFEST_SIZE')
+        if canonical_bytes(value)!=canonical_bytes(expected):
+            raise ExportError('MANIFEST_SCHEMA_OR_POLICY_MISMATCH')
+        if len(canonical_bytes(value))>JSON_BYTES:
+            raise ExportError('MANIFEST_SIZE')
     except (KeyError,TypeError,ValueError) as error:
-        if isinstance(error,ExportError):raise
+        if isinstance(error,ExportError):
+            raise
         raise ExportError('MANIFEST_INVALID') from error
     return expected
 
 
 def content_digest(manifest,count,sample_chain_digest):
+    """Bind the manifest and row count to the digest of the complete sample chain."""
     return digest(canonical_bytes(dict(manifest=manifest,sample_count=count,sample_chain_sha256=sample_chain_digest)))

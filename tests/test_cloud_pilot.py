@@ -1,3 +1,4 @@
+"""Verify authorized pilot artifact transformations and stable pseudonymous group identity."""
 import sqlite3
 import hashlib
 import sys

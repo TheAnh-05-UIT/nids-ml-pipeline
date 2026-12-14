@@ -1,6 +1,4 @@
-"""Build bounded flow tensors while preserving full-window packet receipts.
-Tạo flow tensor có giới hạn, giữ receipts của full window.
-"""
+"""Group ordered packets into bidirectional flow tensors and publish bounded extraction evidence."""
 from dataclasses import dataclass
 import hashlib
 import json
@@ -17,23 +15,28 @@ FLOW_OVERHEAD_RESERVATION=4096
 
 @dataclass(frozen=True)
 class ResourceLimits:
+    """Define the retained state budget and packet, flow, and window limits for extraction."""
     max_active_flows:int=32
     max_packets_per_window:int=100000
     max_input_packets:int=1000000
     memory_budget_bytes:int=1048576
 
     def validate(self,*,decoded_pcap=False):
-        if type(decoded_pcap) is not bool:raise ExtractionError('Explicit decoded scope required')
+        if type(decoded_pcap) is not bool:
+            raise ExtractionError('Explicit decoded scope required')
         for name,maximum in [('max_active_flows',256 if decoded_pcap else 128),('max_packets_per_window',1000000),
                              ('max_input_packets',1000000),('memory_budget_bytes',67108864)]:
             value=getattr(self,name)
-            if type(value) is not int or not 1<=value<=maximum:raise ExtractionError('Invalid resource limit: '+name)
-        if self.memory_budget_bytes<BASE_RESERVATION:raise ExtractionError('Memory budget below base reservation')
+            if type(value) is not int or not 1<=value<=maximum:
+                raise ExtractionError('Invalid resource limit: '+name)
+        if self.memory_budget_bytes<BASE_RESERVATION:
+            raise ExtractionError('Memory budget below base reservation')
         return self
 
 
 @dataclass(frozen=True)
 class PacketReceipt:
+    """Record how one source packet was processed, even when it did not fit in the retained tensor."""
     context:CaptureContext
     flow_tuple:tuple
     window_index:int
@@ -52,34 +55,44 @@ class PacketReceipt:
 
 @dataclass(frozen=True)
 class FlowTensor:
+    """Store the tensor shape, little-endian float32 bytes, and canonical lineage metadata."""
     shape:tuple
     tensor_bytes:bytes
     metadata_json:bytes
 
     @property
-    def metadata(self):return json.loads(self.metadata_json)
+    def metadata(self):
+        return json.loads(self.metadata_json)
 
     def to_dict(self):
         return dict(kind='flow_tensor',shape=list(self.shape),dtype='<f4',
                     tensor_sha256=hashlib.sha256(self.tensor_bytes).hexdigest(),metadata=self.metadata)
 
     def to_numpy(self,*,batch=True):
-        if type(batch) is not bool:raise ExtractionError('Expected boolean batch flag')
-        try:import numpy as np
-        except ImportError as error:raise RuntimeError('NumPy required only for tensor view; no auto-install') from error
+        """Decode the tensor bytes and optionally prepend a batch dimension for the model."""
+        if type(batch) is not bool:
+            raise ExtractionError('Expected boolean batch flag')
+        try:
+            import numpy as np
+        except ImportError as error:
+            raise RuntimeError('NumPy required only for tensor view; no auto-install') from error
+
         array=np.frombuffer(self.tensor_bytes,dtype='<f4').reshape(self.shape)
         return array.reshape((1,*self.shape)).copy() if batch else array.copy()
 
 
 @dataclass(frozen=True)
 class ExtractionComplete:
+    """Mark the terminal extraction state and capture its final counters."""
     status:str
     stats_json:bytes
 
-    def to_dict(self):return dict(kind='stream_complete',status=self.status,stats=json.loads(self.stats_json))
+    def to_dict(self):
+        return dict(kind='stream_complete',status=self.status,stats=json.loads(self.stats_json))
 
 
 class _FlowState:
+    """Retain the earliest packet rows and accumulate direction and overflow evidence for one flow."""
     def __init__(self,packet,n):
         self.buffer=bytearray(n*RECORD.size)
         self.first_tuple=packet.forward_tuple
@@ -96,27 +109,35 @@ class _FlowState:
         self.icmp_identifier_changed=False
 
     def add(self,packet,n):
+        """Update whole-flow counts and digests even if the tensor has reached its retention limit."""
         retained=self.count<n
         self.full_digest.update(bytes.fromhex(packet.packet_sha256))
         if retained:
             RECORD.pack_into(self.buffer,self.count*RECORD.size,packet.timestamp_ns,packet.ordinal,*packet.features[1:])
-        else:self.overflow_digest.update(bytes.fromhex(packet.packet_sha256))
+        else:
+            self.overflow_digest.update(bytes.fromhex(packet.packet_sha256))
         self.count+=1
-        self.last_timestamp=packet.timestamp_ns;self.last_ordinal=packet.ordinal
-        if packet.forward_tuple==self.first_tuple:self.forward_count+=1
-        else:self.reverse_count+=1
+        self.last_timestamp=packet.timestamp_ns
+        self.last_ordinal=packet.ordinal
+        if packet.forward_tuple==self.first_tuple:
+            self.forward_count+=1
+        else:
+            self.reverse_count+=1
         self.icmp_identifier_changed |= packet.icmp_identifier!=self.icmp_identifier
         return retained
 
 
 class FlowExtractor:
-    """Một capture/run/segment trên một instance; caller phải drain events, không queue toàn dataset."""
+    """Process one capture segment as a stream of packet receipts, flow tensors, and a final completion event."""
 
     def __init__(self,context,config=None,limits=None):
-        if not isinstance(context,CaptureContext):raise ExtractionError('Expected CaptureContext')
+        if not isinstance(context,CaptureContext):
+            raise ExtractionError('Expected CaptureContext')
         self.context=CaptureContext.from_dict(context.to_dict())
         self.config=validate_configuration(configuration() if config is None else config)
-        if limits is not None and not isinstance(limits,ResourceLimits):raise ExtractionError('Expected ResourceLimits')
+        if limits is not None and not isinstance(limits,ResourceLimits):
+            raise ExtractionError('Expected ResourceLimits')
+
         self.limits=(ResourceLimits() if limits is None else limits).validate(decoded_pcap=self.config['input_kind']=='decoded_pcap')
         self.n=self.config['tensor_shape'][0]
         self.flow_reservation=FLOW_OVERHEAD_RESERVATION+self.n*RECORD.size
@@ -134,10 +155,15 @@ class FlowExtractor:
                     accounted_state_bytes=BASE_RESERVATION+len(self._flows)*self.flow_reservation)
 
     def _flush(self,anchor,index,complete):
-        # Dict insertion order = first-observed flow order; không sort timestamps.
+        # Preserve first-observed flow order so tensor emission agrees with the source receipts.
+        """Emit fixed-size tensors in first-observed flow order and leave unused rows zero-filled."""
         while self._flows:
-            key=next(iter(self._flows));state=self._flows.pop(key)
-            count=min(state.count,self.n);output=bytearray(self.n*11*4);ordinals=[]
+            key=next(iter(self._flows))
+            state=self._flows.pop(key)
+            count=min(state.count,self.n)
+            # A zero-filled buffer leaves the rows beyond the retained packets as padding.
+            output=bytearray(self.n*11*4)
+            ordinals=[]
             for i in range(count):
                 timestamp,ordinal,*values=RECORD.unpack_from(state.buffer,i*RECORD.size)
                 row=normalize_row((timestamp/1e9,*values),timestamp-state.first_timestamp)
@@ -167,31 +193,57 @@ class FlowExtractor:
             yield FlowTensor((self.n,11,1),bytes(output),canonical_bytes(metadata))
 
     def run(self,packets,*,input_complete):
-        if self.status!='NEW':raise ExtractionError('Extractor instances cannot resume/replay')
-        if type(input_complete) is not bool:raise ExtractionError('Explicit input completeness required')
-        self.status='RUNNING';anchor=None;index=0;window_count=0;previous=None
+        """Consume ordered packets into fixed ten-second windows and yield extraction evidence.
+
+        Args:
+            packets: Packet records in capture order with nondecreasing timestamps.
+            input_complete: Whether the caller can attest that this input segment is complete.
+
+        Yields:
+            Packet receipts, flow tensors, and completion evidence. The N20 profile retains up to 20 rows per flow, each containing 11 features.
+        """
+        if self.status!='NEW':
+            raise ExtractionError('Extractor instances cannot resume/replay')
+        if type(input_complete) is not bool:
+            raise ExtractionError('Explicit input completeness required')
+        self.status='RUNNING'
+        anchor=None
+        index=0
+        window_count=0
+        previous=None
+
         try:
             for raw in packets:
                 if self._stats['input_packets']>=self.limits.max_input_packets:
                     raise ResourceLimitError('Input packet limit exceeded')
                 self._stats['input_packets']+=1
                 packet=extract_features(raw, input_kind=self.config['input_kind'])
-                if packet.context!=self.context:raise ExtractionError('Capture/run/segment mismatch')
+                if packet.context!=self.context:
+                    raise ExtractionError('Capture/run/segment mismatch')
                 if previous is not None:
-                    if packet.ordinal<=previous[0]:raise ExtractionError('Packet ordinal duplicate/regression')
-                    if packet.timestamp_ns<previous[1]:raise ExtractionError('Timestamp regression; no implicit sort')
+                    if packet.ordinal<=previous[0]:
+                        raise ExtractionError('Packet ordinal duplicate/regression')
+                    if packet.timestamp_ns<previous[1]:
+                        raise ExtractionError('Timestamp regression; no implicit sort')
                 if anchor is None:
-                    anchor=packet.timestamp_ns;self._stats['windows']=1
+                    anchor=packet.timestamp_ns
+                    self._stats['windows']=1
+                # The timestamp exactly at anchor plus ten seconds stays in the current window.
                 elif packet.timestamp_ns>anchor+10000000000:
                     yield from self._flush(anchor,index,True)
-                    anchor=packet.timestamp_ns;index+=1;window_count=0;self._stats['windows']+=1
+                    anchor=packet.timestamp_ns
+                    index+=1
+                    window_count=0
+                    self._stats['windows']+=1
                 if window_count>=self.limits.max_packets_per_window:
                     raise ResourceLimitError('Full window packet limit exceeded')
                 key=packet.canonical_tuple
                 if key not in self._flows:
                     projected=BASE_RESERVATION+(len(self._flows)+1)*self.flow_reservation
-                    if len(self._flows)>=self.limits.max_active_flows:raise ResourceLimitError('Active flow limit exceeded')
-                    if projected>self.limits.memory_budget_bytes:raise ResourceLimitError('Accounted state memory budget exceeded')
+                    if len(self._flows)>=self.limits.max_active_flows:
+                        raise ResourceLimitError('Active flow limit exceeded')
+                    if projected>self.limits.memory_budget_bytes:
+                        raise ResourceLimitError('Accounted state memory budget exceeded')
                     self._flows[key]=_FlowState(packet,self.n)
                     self._stats['peak_active_flows']=max(self._stats['peak_active_flows'],len(self._flows))
                     self._stats['peak_retained_buffer_bytes']=max(self._stats['peak_retained_buffer_bytes'],len(self._flows)*self.n*RECORD.size)
@@ -199,18 +251,25 @@ class FlowExtractor:
                 retained=self._flows[key].add(packet,self.n)
                 self._stats['overflow_packets']+=not retained
                 self._stats['unknown_protocol_token_packets']+=bool(packet.unknown_protocol_tokens)
-                self._stats['accepted_packets']+=1;self._stats['emitted_receipts']+=1
-                window_count+=1;previous=(packet.ordinal,packet.timestamp_ns)
+                self._stats['accepted_packets']+=1
+                self._stats['emitted_receipts']+=1
+                window_count+=1
+                previous=(packet.ordinal,packet.timestamp_ns)
                 yield PacketReceipt(packet.context,key,index,packet.ordinal,packet.timestamp_ns,
                                     packet.packet_sha256,retained,packet.unknown_protocol_tokens)
-            if anchor is not None:yield from self._flush(anchor,index,input_complete)
+            if anchor is not None:
+                yield from self._flush(anchor,index,input_complete)
             self.status='COMPLETE' if input_complete else 'PARTIAL'
             yield ExtractionComplete(self.status,canonical_bytes(self.stats))
         except GeneratorExit:
-            if self.status=='RUNNING':self.status='ABORTED'
+            if self.status=='RUNNING':
+                self.status='ABORTED'
             raise
         except Exception as error:
-            self.status='FAILED';self.failure=dict(type=type(error).__name__,message=str(error));raise
+            self.status='FAILED'
+            self.failure=dict(type=type(error).__name__,message=str(error))
+            raise
         finally:
-            if self.status=='RUNNING':self.status='ABORTED'
+            if self.status=='RUNNING':
+                self.status='ABORTED'
             self._flows.clear()

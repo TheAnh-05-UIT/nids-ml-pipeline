@@ -20,6 +20,7 @@ from nids_ml.evaluation.thresholds import validate_threshold
 
 
 class RoundBudget(Budget):
+    """Limit the time and resources available to a single local round."""
     deadline = None
 
     def check(self, *args, **kwargs):
@@ -28,10 +29,12 @@ class RoundBudget(Budget):
 
 
 def phase_event(name,started,**fields):
+    """Emit a structured phase event with elapsed monotonic time for the run log."""
     print(json.dumps(dict(event=name,wall_seconds=time.monotonic()-started,**fields)),flush=True)
 
 
 class TrainingBatchWitness:
+    """Record sample IDs supplied to the optimizer so the training pass can be checked against the planned subset."""
     def __init__(self,reader,expected_ids):
         self.reader=reader
         self.budget=reader.budget
@@ -42,6 +45,7 @@ class TrainingBatchWitness:
         return self.reader.counts(split,client)
 
     def batches(self,split,client,**kwargs):
+        """Yield training batches while recording their exact sample membership."""
         with closing(self.reader.batches(split,client,**kwargs)) as batches:
             for batch in batches:
                 ids=batch['sample_id']
@@ -52,6 +56,7 @@ class TrainingBatchWitness:
                 self.observed_ids.extend(ids)
 
     def verify(self):
+        """Require the consumed sample IDs to match the selected subset."""
         require(sorted(self.observed_ids)==self.expected_ids,'TRAIN_OPTIMIZER_MEMBERSHIP')
         return self.observed_ids
 
@@ -60,6 +65,7 @@ class BatchTrainer:
     """Duck-typed SDK trainer: len(reader) is the true round contribution count.
     SDK nhận reader thay ndarray; không giả số mẫu hoặc load toàn pool vào RAM.
     """
+
     def __init__(self, template, output, *, verify_training_rows=False):
         self.spec,self.output=template,output
         self.trainer=StreamTrainer()
@@ -75,6 +81,7 @@ class BatchTrainer:
         return self.trainer.get_weights()
 
     def set_weights(self, arrays, training_step=0):
+        """Validate incoming tensors and reset optimizer state for the next local update."""
         require(type(training_step) is int and training_step==0,'GLOBAL_OPTIMIZER_STEP_MUST_RESET')
         encode_weights(arrays,template=self.spec)
         start=time.monotonic()
@@ -84,6 +91,7 @@ class BatchTrainer:
             phase_event('GLOBAL_APPLY',start)
 
     def train(self, x, y, epochs=1, batch_size=64):
+        """Train against the active bounded round reader and save the local IUTFW artifact."""
         start=time.monotonic()
         require(x is self.reader and y is None and isinstance(x,RoundReader), 'BOUND_CATALOG_READER_REQUIRED')
         require(x.manifest['catalog_id']==self.spec.catalog_id and self.transfer_context is not None,
@@ -92,6 +100,7 @@ class BatchTrainer:
                 and 1<=batch_size<=128,'TRAINING_BUDGET')
         updates=[]
         subset=x.report() if self.verify_training_rows else None
+
         for epoch in range(epochs):
             reader=TrainingBatchWitness(x,subset['sample_ids']) if self.verify_training_rows else x
             update=self.trainer.train_epoch(reader,x.client,batch_size=batch_size,
@@ -99,6 +108,7 @@ class BatchTrainer:
             if self.verify_training_rows:
                 update['optimizer_sample_ids']=reader.verify()
             updates.append(update)
+
         raw=encode_weights(self.get_weights(),self.training_step,self.transfer_context,template=self.spec)
         with (self.output/f'round-{x.round_id}-local.iutfw').open('xb') as stream:
             stream.write(raw)
@@ -109,6 +119,7 @@ class BatchTrainer:
 
 
 def send_ready(cfg,peer,epoch,trainer,readers,target,started):
+    """Report that the client verified its local inputs and applied the expected bootstrap for this epoch."""
     template=trainer.spec
     raw=read_artifact(cfg['initial_weights'],template=template)
     header,blobs,digest=validate_artifact(raw,template=template)
@@ -128,12 +139,14 @@ def send_ready(cfg,peer,epoch,trainer,readers,target,started):
     trainer.set_weights(tuple(np.frombuffer(x,dtype='<f4').reshape(shape).copy()
                               for x,(_,shape) in zip(blobs,template.tensors)),0)
     require(sha(b''.join(x.tobytes() for x in trainer.get_weights()))==digest,'READY_MODEL_INITIAL_TENSOR')
+
     for reader in readers:
         where,args=reader.selection('train',reader.client)
         with readonly(reader.index) as db:
             rows=db.execute('SELECT id,sha,group_id,y,family FROM samples WHERE '+where+' ORDER BY id',args).fetchall()
         require(len(rows)==cfg['samples'][peer] and sha(canonical_bytes(rows))==cfg['pilot']['memberships'][peer],
                 'READY_EXACT_ROUND_MEMBERSHIP')
+
     witness=ready_witness(cfg,peer,epoch,digest)
     status,response=http_request('POST',cfg['controller_url'],'/v1/controller/receipts',witness,cfg['request_timeout'])
     require(status==200 and response=={'protocol_version':1,'ready_accepted':True},'CLIENT_READY_REJECTED')
@@ -142,6 +155,7 @@ def send_ready(cfg,peer,epoch,trainer,readers,target,started):
 
 
 def finish_round(cfg, peer, epoch, rid, trainer, reader, index, target, result, threshold):
+    """Record the applied global payload and send the controller the client's completion evidence."""
     require(result['round_id']==rid and result['global_version']==rid
             and ('pilot' not in cfg or result.get('peer_id')==peer),
             'ROUND_RECEIPT_IDENTITY')
@@ -152,12 +166,14 @@ def finish_round(cfg, peer, epoch, rid, trainer, reader, index, target, result, 
     probe,restored=restore_checkpoint(checkpoint_dir,expected_catalog_id=cfg['catalog_id'])
     require(saved['weights_sha256']==restored['weights_sha256']==result['global_tensor_sha256'],
             'CHECKPOINT_GLOBAL_TENSOR')
+
     with closing(reader.batches('validation',index,batch_size=cfg['batch_size'])) as probe_batches:
         batch=next(probe_batches,None)
         require(batch is not None and len(batch['y'])>0,'CHECKPOINT_RESTORE')
         probabilities=trainer.trainer.predict(batch['X']).reshape(-1)
         restored_probabilities=probe.predict(batch['X']).reshape(-1)
         error=float(trainer.trainer.np.max(trainer.trainer.np.abs(probabilities-restored_probabilities)))
+
     require(error<=1e-7,'CHECKPOINT_RESTORE')
     phase_event('CHECKPOINT_PARITY',start,peer=peer,round_id=rid)
     record=dict(result,checkpoint_restore_max_error=error)
@@ -183,13 +199,15 @@ def finish_round(cfg, peer, epoch, rid, trainer, reader, index, target, result, 
 
 def run_batch_client(cfg, peer, catalog, output, *, workspace, sources=None,skip_test=False,threshold=.5,
                      verified_catalog=None,initialization_started=None):
+    """Select local subsets, run the SDK exchange, and verify the results for each configured pilot round."""
     from user_tf.exchange import MLExchangeClient, ModelExchangeError
     from nids_ml.models.flow_cnn import runtime_info
 
     require(peer in cfg['peers'],'PEER_IDENTITY')
     if initialization_started is None:
         initialization_started=time.monotonic()
-    require(type(skip_test) is bool,'SKIP_TEST_MUST_BE_BOOL');threshold=validate_threshold(threshold)
+    require(type(skip_test) is bool,'SKIP_TEST_MUST_BE_BOOL')
+    threshold=validate_threshold(threshold)
     index=sorted(cfg['peers']).index(peer)
     # Validate both round memberships and all local inputs before network/training.
     # Kiểm catalog, subset và đủ data trước khi đăng ký completion hoặc upload.
@@ -206,9 +224,15 @@ def run_batch_client(cfg, peer, catalog, output, *, workspace, sources=None,skip
     for reader in readers:
         require(reader.manifest['catalog_id']==cfg['catalog_id'] and reader.pool==cfg['pool_samples'][peer]
                 and len(reader)==cfg['samples'][peer], 'CATALOG_JOB_SAMPLE_MISMATCH')
-        for split in (('train','validation') if skip_test else ('train','validation','test')):reader.preflight(split,index)
-    target=fresh_output(output);target.mkdir()
-    budget=RoundBudget(target,TrainingLimits());records=[];used=set()
+        for split in (('train','validation') if skip_test else ('train','validation','test')):
+            reader.preflight(split,index)
+
+    target=fresh_output(output)
+    target.mkdir()
+    budget=RoundBudget(target,TrainingLimits())
+    records=[]
+    used=set()
+
     try:
         trainer=BatchTrainer(CatalogTemplate(cfg['catalog_id']),target,verify_training_rows='pilot' in cfg)
         deadline=time.monotonic()+cfg['startup_timeout']
@@ -216,12 +240,16 @@ def run_batch_client(cfg, peer, catalog, output, *, workspace, sources=None,skip
             try:
                 _,health=http_request('GET',cfg['sn_url'],'/health',timeout=cfg['request_timeout'])
                 require(health.get('service')=='independent-sn' and health.get('api_version')=='1','SN_HEALTH')
-                epoch=health['instance_id'];break
+                epoch=health['instance_id']
+                break
             except OSError:
-                require(time.monotonic()<deadline,'STARTUP_TIMEOUT');time.sleep(cfg['poll_interval'])
+                require(time.monotonic()<deadline,'STARTUP_TIMEOUT')
+                time.sleep(cfg['poll_interval'])
 
         class PacedClient(MLExchangeClient):
+            """Space session polling requests and record timings for update submission, global fetch, and the applied-model acknowledgment."""
             next_session=0.
+
             def session(self,*args):
                 time.sleep(max(0.,self.next_session-time.monotonic()))
                 self.next_session=time.monotonic()+cfg['poll_interval']
@@ -251,17 +279,23 @@ def run_batch_client(cfg, peer, catalog, output, *, workspace, sources=None,skip
                 require(health.get('instance_id')==epoch,'SN_EPOCH_CHANGED')
                 try:
                     session=client.session(trainer.spec,rid)
-                    require(session['round']['phase']=='collecting','ROUND_NOT_COLLECTING');break
+                    require(session['round']['phase']=='collecting','ROUND_NOT_COLLECTING')
+                    break
                 except ModelExchangeError as error:
-                    if not any(code in str(error) for code in ('Stale round','SN_UNAVAILABLE')):raise
+                    if not any(code in str(error) for code in ('Stale round','SN_UNAVAILABLE')):
+                        raise
                 time.sleep(cfg['poll_interval'])
-            reader.scratch=target;reader.budget=budget;budget.deadline=time.monotonic()+cfg['round_timeout']
-            trainer.reader=reader;trainer.transfer_context=context(epoch,rid,peer,'local')
+            reader.scratch=target
+            reader.budget=budget
+            budget.deadline=time.monotonic()+cfg['round_timeout']
+            trainer.reader=reader
+            trainer.transfer_context=context(epoch,rid,peer,'local')
             result=client.train_round(trainer,reader,None,rid,epochs=cfg['epochs'],batch_size=cfg['batch_size'],
                                       timeout=cfg['round_timeout'],checkpoint_dir=None)
             raw=encode_weights(trainer.get_weights(),0,context(epoch,rid,result['aggregator'],'global'),template=trainer.spec)
             require(sha(raw)==result['global_sha256'],'GLOBAL_ARTIFACT_RECONSTRUCTION')
-            with (target/f'round-{rid}-global.iutfw').open('xb') as stream:stream.write(raw)
+            with (target/f'round-{rid}-global.iutfw').open('xb') as stream:
+                stream.write(raw)
             message=client.request('GET',f'/v1/ml/global/{rid}')
             require(message['weights_sha256']==sha(raw) and set(message['contributions'])==set(cfg['peers']) and all(
                 message['contributions'][p]['samples']==cfg['samples'][p] for p in cfg['peers']), 'GLOBAL_CONTRIBUTION_COUNTS')
@@ -285,6 +319,8 @@ def run_batch_client(cfg, peer, catalog, output, *, workspace, sources=None,skip
             resources=dict(peak_python_rss_bytes=budget.peak_python_rss,peak_scratch_bytes=budget.peak_scratch))
         if 'pilot' in cfg:
             report['final_validation_status']='FINAL_VALIDATION_PENDING'
-        write_json(target/'result.json',report);return report
+        write_json(target/'result.json',report)
+        return report
     except Exception as error:
-        write_json(target/'FAILED.json',dict(error=str(error),completed_rounds=len(records),automatic_retry=False));raise
+        write_json(target/'FAILED.json',dict(error=str(error),completed_rounds=len(records),automatic_retry=False))
+        raise

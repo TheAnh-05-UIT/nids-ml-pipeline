@@ -31,6 +31,7 @@ def policy():
 
 @dataclass(frozen=True)
 class PcapViewLimits:
+    """Bound the resources required to index PCAP record headers and offsets."""
     max_records:int=250000
     sqlite_bytes:int=64*1048576
     cache_kib:int=1024
@@ -68,6 +69,7 @@ def validate_source(source):
 
 @dataclass(frozen=True)
 class PcapRecordReference:
+    """Identify one source record by its ordinal, timestamp, byte range, and digest."""
     processing_index:int
     source_ordinal:int
     timestamp_ns:int
@@ -98,28 +100,39 @@ def _records(db,source,*,source_order=False):
 
 def _summary(db,source):
     source_digest=hashlib.sha256(b'nids-pcap-record-source-order/1\0')
-    previous=None;regressions=max_regression=count=0;offset=24
+    previous=None
+    regressions=max_regression=count=0
+    offset=24
     for record in _records(db,source,source_order=True):
         count+=1
         if record.source_ordinal!=count or record.record_offset!=offset:
             raise OrderingError('PCAP_INDEX_SOURCE_GAP_DUPLICATE_OR_OFFSET')
         offset+=16+record.captured_length
         if previous is not None and record.timestamp_ns<previous:
-            regressions+=1;max_regression=max(max_regression,previous-record.timestamp_ns)
+            regressions+=1
+            max_regression=max(max_regression,previous-record.timestamp_ns)
         previous=record.timestamp_ns
         source_digest.update(bytes.fromhex(record.raw_record_sha256))
     if count!=source['expected_records'] or offset!=source['size_bytes']:
         raise OrderingError('PCAP_INDEX_INCOMPLETE_SOURCE')
+
     ordered=hashlib.sha256(b'nids-pcap-record-processing-order/1\0'+canonical_bytes(source)+canonical_bytes(policy()))
-    previous=None;moved=number=0;minimum=maximum=None
+    previous=None
+    moved=number=0
+    minimum=maximum=None
     for record in _records(db,source):
-        number+=1;key=(record.timestamp_ns,record.source_ordinal)
-        if previous is not None and key<=previous:raise OrderingError('PCAP_PROCESSING_ORDER')
-        previous=key;moved+=record.processing_index!=record.source_ordinal
-        if minimum is None:minimum=record.timestamp_ns
+        number+=1
+        key=(record.timestamp_ns,record.source_ordinal)
+        if previous is not None and key<=previous:
+            raise OrderingError('PCAP_PROCESSING_ORDER')
+        previous=key
+        moved+=record.processing_index!=record.source_ordinal
+        if minimum is None:
+            minimum=record.timestamp_ns
         maximum=record.timestamp_ns
         ordered.update(canonical_bytes(record.to_dict())+b'\n')
-    if number!=count:raise OrderingError('PCAP_PROCESSING_COUNT')
+    if number!=count:
+        raise OrderingError('PCAP_PROCESSING_COUNT')
     return dict(record_count=count,source_order_sha256=source_digest.hexdigest(),
         processing_order_sha256=ordered.hexdigest(),source_timestamp_regressions=regressions,
         max_regression_ns=max_regression,moved_records=moved,min_timestamp_ns=minimum,max_timestamp_ns=maximum)
@@ -128,7 +141,8 @@ def _summary(db,source):
 def _readonly(path,limits):
     db=sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)
     try:
-        db.execute('PRAGMA query_only=ON');db.execute('PRAGMA trusted_schema=OFF')
+        db.execute('PRAGMA query_only=ON')
+        db.execute('PRAGMA trusted_schema=OFF')
         db.execute('PRAGMA cache_size=-'+str(limits.cache_kib))
         if db.execute("SELECT type FROM sqlite_master WHERE name='packets'").fetchone()!=('table',):
             raise OrderingError('PCAP_PACKETS_TABLE_REQUIRED')
@@ -136,36 +150,48 @@ def _readonly(path,limits):
         db.set_progress_handler(lambda:int(time.monotonic()-started>limits.timeout_seconds),10000)
         return db
     except BaseException:
-        db.close();raise
+        db.close()
+        raise
 
 
 def build_pcap_view(source,workspace,output,*,limits=None,progress=None):
-    """Publish only after EOF/hash/count agree; keep failed work, never overwrite.
-    Chỉ publish khi EOF/hash/count đúng; giữ output lỗi và không ghi đè.
-    """
-    source=validate_source(source);limits=(PcapViewLimits() if limits is None else limits).validate()
-    if source['expected_records']>limits.max_records:raise OrderingLimitError('PCAP_VIEW_EXPECTED_COUNT_BUDGET')
-    workspace=Path(workspace).resolve();path=regular_file(workspace/source['path'])
+    """Index packet records from the pinned PCAP in a bounded, sortable view without rewriting the source."""
+    source=validate_source(source)
+    limits=(PcapViewLimits() if limits is None else limits).validate()
+    if source['expected_records']>limits.max_records:
+        raise OrderingLimitError('PCAP_VIEW_EXPECTED_COUNT_BUDGET')
+
+    workspace=Path(workspace).resolve()
+    path=regular_file(workspace/source['path'])
     output=_fresh_directory(output)
     if not output.resolve().is_relative_to(workspace/'artifacts/runs'):
         raise OrderingError('PCAP_VIEW_OUTPUT_UNDER_ARTIFACTS_RUNS_REQUIRED')
-    if path.stat().st_size!=source['size_bytes']:raise OrderingError('PCAP_VIEW_SOURCE_SIZE_MISMATCH')
+    if path.stat().st_size!=source['size_bytes']:
+        raise OrderingError('PCAP_VIEW_SOURCE_SIZE_MISMATCH')
     if shutil.disk_usage(output.parent).free<limits.scratch_bytes+limits.min_free_bytes:
         raise OrderingLimitError('PCAP_VIEW_DISK_RESERVE_PLUS_SCRATCH')
-    signature=file_signature(path);output.mkdir()
+
+    signature=file_signature(path)
+    output.mkdir()
     _new_json(output/'plan.json',dict(format=FORMAT,source=source,policy=policy(),limits=asdict(limits)))
-    started=time.monotonic();db=None
+    started=time.monotonic()
+    db=None
 
     def budget():
-        if time.monotonic()-started>limits.timeout_seconds:raise OrderingLimitError('PCAP_VIEW_TIMEOUT')
+        if time.monotonic()-started>limits.timeout_seconds:
+            raise OrderingLimitError('PCAP_VIEW_TIMEOUT')
         if sum(item.stat().st_size for item in output.iterdir() if item.is_file())>limits.scratch_bytes:
             raise OrderingLimitError('PCAP_VIEW_SCRATCH_LIMIT')
-        if shutil.disk_usage(output).free<limits.min_free_bytes:raise OrderingLimitError('PCAP_VIEW_DISK_RESERVE')
+        if shutil.disk_usage(output).free<limits.min_free_bytes:
+            raise OrderingLimitError('PCAP_VIEW_DISK_RESERVE')
 
     try:
-        index=output/'index.sqlite';db=sqlite3.connect(index)
-        db.execute('PRAGMA page_size=4096');db.execute('PRAGMA max_page_count='+str(limits.sqlite_bytes//4096))
-        db.execute('PRAGMA cache_size=-'+str(limits.cache_kib));db.execute('PRAGMA journal_mode=DELETE')
+        index=output/'index.sqlite'
+        db=sqlite3.connect(index)
+        db.execute('PRAGMA page_size=4096')
+        db.execute('PRAGMA max_page_count='+str(limits.sqlite_bytes//4096))
+        db.execute('PRAGMA cache_size=-'+str(limits.cache_kib))
+        db.execute('PRAGMA journal_mode=DELETE')
         db.execute('PRAGMA temp_store=MEMORY')
         db.set_progress_handler(lambda:int(time.monotonic()-started>limits.timeout_seconds),10000)
         db.execute('CREATE TABLE packets(timestamp_ns INTEGER NOT NULL,source_ordinal INTEGER NOT NULL UNIQUE,'
@@ -180,21 +206,31 @@ def build_pcap_view(source,workspace,output,*,limits=None,progress=None):
             db.execute('INSERT INTO packets('+COLUMNS+') VALUES(?,?,?,?,?,?)',
                 (item['timestamp_ns'],ordinal,item['record_offset'],item['captured_length'],
                  item['original_length'],bytes.fromhex(item['raw_record_sha256'])))
-            if ordinal%limits.commit_every==0:db.commit();budget()
+            if ordinal%limits.commit_every==0:
+                db.commit()
+                budget()
 
         metadata=scan_record_headers(path,expected_sha256=source['capture']['capture_sha256'],
             expected_size=source['size_bytes'],record_sink=sink,progress=progress)
-        if metadata['records']!=source['expected_records']:raise OrderingError('PCAP_VIEW_EXPECTED_COUNT_MISMATCH')
+        if metadata['records']!=source['expected_records']:
+            raise OrderingError('PCAP_VIEW_EXPECTED_COUNT_MISMATCH')
         db.commit()
         # Store rank once; lookup stays O(log N), not a COUNT scan per packet.
         # Ghi processing_index một lần; lookup không quét COUNT toàn index mỗi packet.
         for number,(ordinal,) in enumerate(db.execute('SELECT source_ordinal FROM packets ORDER BY timestamp_ns,source_ordinal'),1):
             db.execute('UPDATE packets SET processing_index=? WHERE source_ordinal=?',(number,ordinal))
-            if number%limits.commit_every==0:budget()
-        db.commit();summary=_summary(db,source);budget();db.close();db=None
-        if index.stat().st_size>limits.sqlite_bytes:raise OrderingLimitError('PCAP_VIEW_SQLITE_SIZE')
+            if number%limits.commit_every==0:
+                budget()
+        db.commit()
+        summary=_summary(db,source)
+        budget()
+        db.close()
+        db=None
+        if index.stat().st_size>limits.sqlite_bytes:
+            raise OrderingLimitError('PCAP_VIEW_SQLITE_SIZE')
         if (file_signature(path)!=signature or file_sha256(path)!=source['capture']['capture_sha256']
-                or file_signature(path)!=signature):raise OrderingError('PCAP_CHANGED_DURING_VIEW')
+                or file_signature(path)!=signature):
+            raise OrderingError('PCAP_CHANGED_DURING_VIEW')
         manifest=dict(format=FORMAT,status='COMPLETE_PCAP_RECORD_VIEW',source=source,policy=policy(),
             limits=asdict(limits),summary=summary,index=dict(filename='index.sqlite',bytes=index.stat().st_size,
             sha256=file_sha256(index)),labels='NOT_EVALUATED',flow_integration='NOT_ACTIVE',HDF5_export='BLOCKED')
@@ -205,14 +241,19 @@ def build_pcap_view(source,workspace,output,*,limits=None,progress=None):
                                            labels_assigned=False,training=False))
         raise
     finally:
-        if db is not None:db.close()
+        if db is not None:
+            db.close()
 
 
 def validate_pcap_view(output):
+    """Verify that the published view matches its record counts, source identity, and checksums."""
     output=Path(output).absolute()
-    if (output/'FAILED.json').exists():raise OrderingError('FAILED_PCAP_VIEW')
+    if (output/'FAILED.json').exists():
+        raise OrderingError('FAILED_PCAP_VIEW')
     manifest_path=regular_file(output/'manifest.json')
-    if manifest_path.stat().st_size>1048576:raise OrderingError('PCAP_MANIFEST_BYTE_LIMIT')
+    if manifest_path.stat().st_size>1048576:
+        raise OrderingError('PCAP_MANIFEST_BYTE_LIMIT')
+
     manifest=strict_json(manifest_path.read_bytes())
     keys={'format','status','source','policy','limits','summary','index','labels','flow_integration','HDF5_export'}
     if (type(manifest) is not dict or set(manifest)!=keys or manifest['format']!=FORMAT
@@ -220,49 +261,62 @@ def validate_pcap_view(output):
             or manifest['labels']!='NOT_EVALUATED' or manifest['flow_integration']!='NOT_ACTIVE'
             or manifest['HDF5_export']!='BLOCKED'):
         raise OrderingError('PCAP_VIEW_MANIFEST_CONTRACT')
-    source=validate_source(manifest['source']);limits=PcapViewLimits(**manifest['limits']).validate()
-    if source['expected_records']>limits.max_records:raise OrderingLimitError('PCAP_VIEW_DECLARED_COUNT_LIMIT')
+
+    source=validate_source(manifest['source'])
+    limits=PcapViewLimits(**manifest['limits']).validate()
+    if source['expected_records']>limits.max_records:
+        raise OrderingLimitError('PCAP_VIEW_DECLARED_COUNT_LIMIT')
     identity=manifest['index']
     if (type(identity) is not dict or set(identity)!={'filename','bytes','sha256'}
             or identity['filename']!='index.sqlite' or type(identity['bytes']) is not int
             or not 1<=identity['bytes']<=limits.sqlite_bytes or type(identity['sha256']) is not str
             or not re.fullmatch('[a-f0-9]{64}',identity['sha256'])):
         raise OrderingError('PCAP_INDEX_MANIFEST')
-    path=regular_file(output/'index.sqlite');signature=file_signature(path)
+
+    path=regular_file(output/'index.sqlite')
+    signature=file_signature(path)
     if path.stat().st_size!=identity['bytes'] or file_sha256(path)!=identity['sha256']:
         raise OrderingError('PCAP_INDEX_HASH_OR_SIZE')
-    with closing(_readonly(path,limits)) as db:summary=_summary(db,source)
+    with closing(_readonly(path,limits)) as db:
+        summary=_summary(db,source)
     if summary!=manifest['summary'] or file_signature(path)!=signature:
         raise OrderingError('PCAP_INDEX_SEMANTIC_DIGEST_OR_MUTATION')
     return manifest
 
 
 def iter_pcap_view(output):
-    """Yield raw-record references; incompatible with synthetic flow/HDF5 contracts.
-    Trả references record gốc; không giả dạng input synthetic cho flow/HDF5.
-    """
-    manifest=validate_pcap_view(output);path=regular_file(Path(output)/'index.sqlite')
+    """Yield record references in the processing order of a validated view."""
+    manifest=validate_pcap_view(output)
+    path=regular_file(Path(output)/'index.sqlite')
     signature=file_signature(path)
+
     with closing(_readonly(path,PcapViewLimits(**manifest['limits']))) as db:
         yield from _records(db,manifest['source'])
-    if file_signature(path)!=signature:raise OrderingError('PCAP_INDEX_CHANGED_DURING_READ')
+    if file_signature(path)!=signature:
+        raise OrderingError('PCAP_INDEX_CHANGED_DURING_READ')
 
 
 class PcapRecordLookup:
     """Read at most one original record into memory; never decode records in isolation.
     Tra tối đa một record gốc trong RAM; không decode lẻ làm mất TCP state.
     """
+
     def __init__(self,output,workspace):
-        self.manifest=validate_pcap_view(output);self.source=self.manifest['source']
+        self.manifest=validate_pcap_view(output)
+        self.source=self.manifest['source']
         self.path=regular_file(Path(workspace)/self.source['path'])
         self.signature=file_signature(self.path)
         if (self.signature[2]!=self.source['size_bytes']
                 or file_sha256(self.path)!=self.source['capture']['capture_sha256']
                 or file_signature(self.path)!=self.signature):
             raise OrderingError('PCAP_LOOKUP_SOURCE_IDENTITY')
-        self.index_path=regular_file(Path(output)/'index.sqlite');self.index_signature=file_signature(self.index_path)
+
+        self.index_path=regular_file(Path(output)/'index.sqlite')
+        self.index_signature=file_signature(self.index_path)
         self.db=_readonly(self.index_path,PcapViewLimits(**self.manifest['limits']))
-        self.stream=None;self.closed=False
+        self.stream=None
+        self.closed=False
+
         try:
             self.stream=self.path.open('rb')
             magic=self.stream.read(4)
@@ -270,13 +324,19 @@ class PcapRecordLookup:
                      b'\x4d\x3c\xb2\xa1':('<',1),b'\xa1\xb2\x3c\x4d':('>',1)}
             self.endian,self.multiplier=formats[magic]
         except BaseException:
-            if self.stream is not None:self.stream.close()
-            self.db.close();raise
+            if self.stream is not None:
+                self.stream.close()
+            self.db.close()
+            raise
 
-    def __enter__(self):return self
-    def __exit__(self,*_):self.close()
+    def __enter__(self):
+        return self
+
+    def __exit__(self,*_):
+        self.close()
 
     def __call__(self,reference):
+        """Read the referenced byte range and check its metadata and digest against the source PCAP."""
         if self.closed or type(reference) is not PcapRecordReference:
             raise OrderingError('OPEN_PCAP_LOOKUP_AND_TYPED_REFERENCE_REQUIRED')
         if (any(type(getattr(reference,key)) is not int for key in
@@ -284,14 +344,19 @@ class PcapRecordLookup:
                 or type(reference.raw_record_sha256) is not str
                 or not re.fullmatch('[a-f0-9]{64}',reference.raw_record_sha256)):
             raise OrderingError('PCAP_LOOKUP_REFERENCE_TYPE')
+
         row=self.db.execute('SELECT '+COLUMNS+',processing_index FROM packets WHERE source_ordinal=?',(reference.source_ordinal,)).fetchone()
         expected=(reference.timestamp_ns,reference.source_ordinal,reference.record_offset,reference.captured_length,
                   reference.original_length,bytes.fromhex(reference.raw_record_sha256),reference.processing_index)
         if row!=expected or reference.capture!=self.source['capture']:
             raise OrderingError('PCAP_LOOKUP_REFERENCE_BINDING')
-        if file_signature(self.path)!=self.signature:raise OrderingError('PCAP_CHANGED_BEFORE_LOOKUP')
-        if file_signature(self.index_path)!=self.index_signature:raise OrderingError('PCAP_INDEX_CHANGED_BEFORE_LOOKUP')
-        self.stream.seek(reference.record_offset);raw=self.stream.read(16+reference.captured_length)
+        if file_signature(self.path)!=self.signature:
+            raise OrderingError('PCAP_CHANGED_BEFORE_LOOKUP')
+        if file_signature(self.index_path)!=self.index_signature:
+            raise OrderingError('PCAP_INDEX_CHANGED_BEFORE_LOOKUP')
+
+        self.stream.seek(reference.record_offset)
+        raw=self.stream.read(16+reference.captured_length)
         if hashlib.sha256(raw).hexdigest()!=reference.raw_record_sha256:
             raise OrderingError('PCAP_RECORD_HASH_MISMATCH')
         seconds,fraction,caplen,wirelen=struct.unpack(self.endian+'IIII',raw[:16])
@@ -302,7 +367,9 @@ class PcapRecordLookup:
 
     def close(self):
         if not self.closed:
-            self.closed=True;self.stream.close();self.db.close()
+            self.closed=True
+            self.stream.close()
+            self.db.close()
             if (file_signature(self.path)!=self.signature
                     or file_sha256(self.path)!=self.source['capture']['capture_sha256']
                     or file_signature(self.path)!=self.signature):

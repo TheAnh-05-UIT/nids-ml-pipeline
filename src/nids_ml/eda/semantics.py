@@ -9,7 +9,6 @@ import csv
 from decimal import Decimal, InvalidOperation
 import hashlib
 import ipaddress
-import math
 from pathlib import Path
 import re
 
@@ -101,7 +100,8 @@ def value_kind(raw, rule):
         return 'raw_zero' if raw == '0' else 'raw_zero_decimal'
     if rule in ('u8','u16','u32','u64','bit','nonnegative','mqtt_type','mqtt_version'):
         try:
-            if len(text)>128:return 'numeric_literal_too_long'
+            if len(text)>128:
+                return 'numeric_literal_too_long'
             number = Decimal(int(text,16)) if re.fullmatch(r'0[xX][0-9a-fA-F]{1,16}',text) else Decimal(text)
         except (ValueError, InvalidOperation):
             return 'non_numeric'
@@ -165,6 +165,7 @@ def payload_markers(raw):
         content=bytes.fromhex(text)[:512].lower()
     except ValueError:
         content=raw[:512].encode('utf-8').lower()
+
     return [name for name,needle in (('HTTP_literal',b'http/'),('script_literal',b'<script'),
                                     ('SQL_literal',b'union select'),('shell_literal',b'/bin/sh')) if needle in content]
 
@@ -175,31 +176,44 @@ def audit_semantics(path, expected_header, focus=None):
     if focus and set(focus)!={d[0] for d in definitions}:
         raise ValueError('Unknown focus feature')
     counts={d[0]:defaultdict(Counter) for d in definitions}
-    examples={d[0]:{} for d in definitions}; markers=defaultdict(Counter)
-    rows=0; classes=set()
+    examples={d[0]:{} for d in definitions}
+    markers=defaultdict(Counter)
+    rows=0
+    classes=set()
+
     with Path(path).open(encoding='utf-8-sig',newline='') as stream:
-        lines=BoundedLines(stream,1048576); reader=csv.reader(lines,strict=True)
+        lines=BoundedLines(stream,1048576)
+        reader=csv.reader(lines,strict=True)
         header=lines.record(reader)
         if header!=expected_header or len(set(header))!=len(header):
             raise ValueError('Exact source schema/order mismatch')
         ids=[(header.index(name),name,rule) for name,_,_,rule,_ in definitions]
         label_id=header.index('Attack_type')
         while True:
-            try:row=lines.record(reader)
-            except StopIteration:break
-            if len(row)!=len(header):raise ValueError('CSV width mismatch')
+            try:
+                row=lines.record(reader)
+            except StopIteration:
+                break
+            if len(row)!=len(header):
+                raise ValueError('CSV width mismatch')
             label=row[label_id]
-            if len(label)>256:raise ValueError('Oversized label')
+            if len(label)>256:
+                raise ValueError('Oversized label')
             classes.add(label)
-            if len(classes)>1000:raise ValueError('Class budget exceeded')
+            if len(classes)>1000:
+                raise ValueError('Class budget exceeded')
             rows+=1
             for i,name,rule in ids:
-                raw=row[i];kind=value_kind(raw,rule);counts[name][kind][label]+=1
+                raw=row[i]
+                kind=value_kind(raw,rule)
+                counts[name][kind][label]+=1
                 if kind not in examples[name] and len(examples[name])<12:
                     examples[name][kind]=safe_example(raw,rule)
                 if name=='tcp.payload':
-                    for marker in payload_markers(raw):markers[marker][label]+=1
-    if fingerprint(path)!=identity:raise ValueError('Input changed during semantic audit')
+                    for marker in payload_markers(raw):
+                        markers[marker][label]+=1
+    if fingerprint(path)!=identity:
+        raise ValueError('Input changed during semantic audit')
     return {'schema_version':'1.0.0','input':identity,'row_count':rows,'scope':'full_scan_rule_counts; not cleaning or causal inference',
             'ruleset':'Wireshark field expectations; exact original exporter version/mapping unknown',
             'columns':{name:{'kinds':{kind:{'count':sum(c.values()),'by_class':dict(sorted(c.items()))} for kind,c in sorted(groups.items())},
@@ -211,27 +225,41 @@ def audit_semantics(path, expected_header, focus=None):
 def audit_label_integrity(path,expected_header):
     """Đối chiếu nhãn và phân biệt raw Inf với overflow parse của payload bytes."""
     from nids_ml.eda.overlap import stream_rows
-    identity=fingerprint(path); pairs=Counter(); problematic=[]; rows=0; mismatch=0
-    counts=defaultdict(Counter); last=None;runs=0
+    identity=fingerprint(path)
+    pairs=Counter()
+    problematic=[]
+    rows=0
+    mismatch=0
+    counts=defaultdict(Counter)
+    last=None
+    runs=0
     ids={n:expected_header.index(n) for n in (*LABELS,'tcp.options','tcp.payload','http.request.uri.query')}
+
     for row in stream_rows(path,expected_header):
-        rows+=1; binary,label=(row[ids[n]] for n in LABELS)
-        if max(len(binary),len(label))>256:raise ValueError('Label token too long')
+        rows+=1
+        binary,label=(row[ids[n]] for n in LABELS)
+        if max(len(binary),len(label))>256:
+            raise ValueError('Label token too long')
         pairs[binary,label]+=1
-        if len(pairs)>1000:raise ValueError('Label pair cap exceeded')
+        if len(pairs)>1000:
+            raise ValueError('Label pair cap exceeded')
         mismatch+=int(binary!=('0' if label=='Normal' else '1'))
-        runs+=int(last!=label);last=label
+        runs+=int(last!=label)
+        last=label
         for name in ('tcp.options','tcp.payload','http.request.uri.query'):
-            raw=row[ids[name]];kind,_=classify(raw)
+            raw=row[ids[name]]
+            kind,_=classify(raw)
             if kind in ('infinity','nan','null_token','blank'):
                 lexical=('literal_nonfinite' if raw.strip().casefold() in ('inf','+inf','-inf','infinity','+infinity','-infinity','nan','+nan','-nan')
                          else 'finite_literal_float64_overflow' if kind=='infinity' else 'missing_token_by_config')
                 counts[name][lexical]+=1
-                if len(problematic)>=1000:raise ValueError('Exceptional-cell reporting cap exceeded')
+                if len(problematic)>=1000:
+                    raise ValueError('Exceptional-cell reporting cap exceeded')
                 problematic.append({'column':name,'data_row':rows,'class':label,'parser_kind':kind,'lexical_explanation':lexical,
                                     'characters':len(raw),'sha256':hashlib.sha256(raw.encode()).hexdigest(),
                                     'safe_missing_token':raw if kind=='null_token' else None})
-    if fingerprint(path)!=identity:raise ValueError('Input changed during audit')
+    if fingerprint(path)!=identity:
+        raise ValueError('Input changed during audit')
     return {'input':identity,'row_count':rows,'scope':'full scan, exact raw label pairs; only three named columns rechecked for nonfinite/missing token explanation',
             'label_pairs':[{'Attack_label':a,'Attack_type':b,'count':v} for (a,b),v in sorted(pairs.items())],
             'binary_vs_type_mismatches':mismatch,'contiguous_class_runs':runs,

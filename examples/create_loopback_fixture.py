@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
+    """Create a fresh synthetic dataset and job inputs for the two-client loopback example."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-name", required=True, help="A fresh directory name under artifacts/runs")
     args = parser.parse_args()

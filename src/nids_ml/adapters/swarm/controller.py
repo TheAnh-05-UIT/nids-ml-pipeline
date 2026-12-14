@@ -1,6 +1,4 @@
-"""Adapt SWOP controller artifact checks to CNN without modifying or patching SWOP.
-Giữ scheduler/receipts SWOP; chỉ thay hai hook kiểm weights TinyRegressor bằng CNN.
-"""
+"""Adapt the SWOP controller to validate CNN artifacts while retaining SWOP's round scheduler and receipts."""
 from swop.controller import Controller, ControllerConfig
 from swop.controller_io import ControllerError, TransportError, ensure
 
@@ -9,6 +7,7 @@ from .readiness import CLIENT_INITIALIZATION_TIMEOUT
 
 
 def cnn_digest(raw, expected_context, template=None):
+    """Return the validated tensor digest and map malformed artifacts to a controller error."""
     try:
         return validate_artifact(raw, expected_context, template=template)[2]
     except (ValueError, KeyError, TypeError):
@@ -16,17 +15,17 @@ def cnn_digest(raw, expected_context, template=None):
 
 
 class CNNController(Controller):
-    """Reuse fresh-job fencing, single create, read retries, journal and receipt barrier.
-    Tái sử dụng guards job mới, không retry create mơ hồ, không mở round sau thiếu receipt.
-    """
+    """Coordinate CNN rounds through SWOP and verify that both clients applied the same global model."""
     maximum_rounds=2
     transfer_context=staticmethod(context)
+
     def __init__(self, *args, template=None, readiness=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.template = CNNTemplate() if template is None else template
         self.readiness=readiness
 
     def _wait_client_initialization(self):
+        """Open the readiness barrier after infrastructure validation and recheck the fresh session until both clients are ready."""
         infra=self.clock()+self.cfg.startup_timeout
         while True:
             try:
@@ -35,6 +34,7 @@ class CNNController(Controller):
             except TransportError:
                 pass
             self._pause(infra)
+
         ensure(self.initial_tensor_sha==self.readiness.initial,'READY_INITIAL_TENSOR')
         deadline=self.clock()+CLIENT_INITIALIZATION_TIMEOUT
         self.readiness.open(self.epoch,deadline)
@@ -54,6 +54,7 @@ class CNNController(Controller):
             self.readiness.complete()  # Enforce the dedicated timeout before the next poll.
 
     def run(self):
+        """Wait for the optional CNN readiness barrier before invoking the SWOP scheduler."""
         if self.readiness is not None:
             try:
                 self._wait_client_initialization()
@@ -63,6 +64,7 @@ class CNNController(Controller):
         return super().run()
 
     def _boundary(self,rid,base,deadline):
+        """Recheck the round boundary and keep round one closed until client readiness is sealed."""
         verified=super()._boundary(rid,base,deadline)
         if rid==1 and self.readiness is not None:
             ensure(self.readiness.sealed,'READY_PEERS_MISSING')
@@ -70,6 +72,7 @@ class CNNController(Controller):
         return verified
 
     def _session(self, peer, deadline):
+        """Validate peer identity and committed version, then check the enclosed checkpoint with the CNN codec."""
         s = self._get(self.cfg.peers[peer], '/v1/ml/session', deadline)
         ensure(set(s) == {'protocol_version','job_id','sn_instance_id','peer_id','participants',
                           'model_id','committed','round'}, 'SL_SESSION_SCHEMA')
@@ -102,7 +105,11 @@ class CNNController(Controller):
 
     def _wait_complete(self, rid, base, deadline):
         # Match the established SWOP completion barrier; CNN digest is the only codec change.
-        # Chỉ hoàn tất sau SN sync + cả hai SL commit + cả hai client receipts khớp weights.
+        # Transport synchronization alone does not prove that both clients applied the global weights.
+        """Wait for SN synchronization, matching SL commits, and completion receipts from both clients.
+
+        The receipts must identify the agreed base and applied tensor digest. The leader publishes weights at SL. This method validates completion evidence and journals the result.
+        """
         while True:
             self._remaining(deadline)
             try:

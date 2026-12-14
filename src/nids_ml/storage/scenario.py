@@ -22,25 +22,30 @@ MAX_FRAME=16384
 
 
 def pipe_header(policy,policy_sha,rule):
+    """Bind a scenario tensor stream to its policy digest and approved source rule."""
     return dict(format=PIPE_FORMAT,policy_sha256=policy_sha,dataset_id=policy['dataset_id'],source=rule,
                 label_provenance=PROVENANCE,independent_ground_truth_verified=False,
                 feature_configuration=configuration(input_kind='decoded_pcap'))
 
 
 def write_frame(stream,kind,payload):
+    """Write a typed and length-bounded payload frame to the scenario stream."""
     require(kind in (b'H',b'T',b'E') and type(payload) is bytes,'SCENARIO_FRAME_TYPE')
     data=kind+payload
     require(1<=len(data)<=MAX_FRAME,'SCENARIO_FRAME_BYTE_CAP')
-    stream.write(struct.pack('<I',len(data)));stream.write(data)
+    stream.write(struct.pack('<I',len(data)))
+    stream.write(data)
     return data
 
 
 def read_frame(stream):
+    """Read one complete scenario frame and reject malformed headers or truncated payloads."""
     prefix=bytearray()
     while len(prefix)<4:
         chunk=stream.read(4-len(prefix))
         require(bool(chunk),'INCOMPLETE_SCENARIO_STREAM')
         prefix.extend(chunk)
+
     length=struct.unpack('<I',prefix)[0]
     require(1<=length<=MAX_FRAME,'SCENARIO_FRAME_BYTE_CAP')
     data=bytearray()
@@ -48,17 +53,20 @@ def read_frame(stream):
         chunk=stream.read(length-len(data))
         require(bool(chunk),'INCOMPLETE_SCENARIO_FRAME')
         data.extend(chunk)
+
     return bytes(data[:1]),bytes(data[1:])
 
 
 def validate_completion(trailer,policy_sha,rule,total,frames_sha=None):
+    """Verify the final stream marker against the expected policy, source, and accepted frame count."""
     require(trailer['format']==PIPE_FORMAT and trailer['policy_sha256']==policy_sha
             and trailer['source_id']==rule['source_id'] and trailer['source_complete'] is True
             and type(trailer['tensors']) is int and trailer['tensors']==total,
             'SCENARIO_COMPLETION_BINDING')
     if frames_sha is not None:
         require(trailer['tensor_frames_sha256']==frames_sha,'SCENARIO_COMPLETION_DIGEST')
-    decoder=trailer['decoder'];stats=trailer['stream']
+    decoder=trailer['decoder']
+    stats=trailer['stream']
     transport=trailer.get('source_identity',dict(compression='none',sha256=rule['sha256'],size_bytes=rule['size_bytes'],
         logical_sha256=rule['sha256'],logical_size_bytes=rule['size_bytes'],logical_verified=True))
     require(transport['compression'] in ('none','gzip') and transport['logical_verified'] is True
@@ -80,6 +88,7 @@ def validate_completion(trailer,policy_sha,rule,total,frames_sha=None):
 
 
 class ScenarioWriter(ShardWriter):
+    """Write bounded scenario HDF5 shards while enforcing an output size policy."""
     format=FORMAT
     provenance=PROVENANCE
     maximum_shards=8192
@@ -90,24 +99,26 @@ class ScenarioWriter(ShardWriter):
         self.maximum=max_output_mib*1048576
 
     def guard(self,*,before_batch=False):
+        """Check available disk and the scenario export budget at write boundaries."""
         size=sum(s['bytes'] for s in self.shards)
         if self.handle is not None:
-            self.handle.flush();size+=self.path.stat().st_size
+            self.handle.flush()
+            size+=self.path.stat().st_size
         require(size+(1048576 if before_batch else 0)<=self.maximum,'SCENARIO_OUTPUT_BYTE_CAP')
         require(shutil.disk_usage(self.directory).free>=1024**3,'SCENARIO_OUTPUT_DISK_RESERVE')
 
     def flush(self):
-        if not self.buffer:return
+        if not self.buffer:
+            return
         self.guard(before_batch=True)
         super().flush()
         self.guard()
 
 
 def export_scenario_pipe(stream,policy_path,policy_sha,source_id,output,*,max_output_mib=1024,progress=None):
-    """Only a full verified EOF trailer can publish a complete HDF5 manifest.
-    Chỉ công bố manifest sau trailer chứng minh EOF toàn nguồn; không nhận prefix.
-    """
-    policy,digest=load_policy(policy_path,policy_sha);rule=select_source(policy,source_id)
+    """Validate the scenario stream through its final marker before publishing HDF5 shard evidence."""
+    policy,digest=load_policy(policy_path,policy_sha)
+    rule=select_source(policy,source_id)
     output=Path(output).absolute()
     require(not output.exists() and not output.is_symlink() and output.parent.is_dir()
             and not any(p.is_symlink() for p in output.parents),'FRESH_SCENARIO_OUTPUT_REQUIRED')
@@ -116,23 +127,36 @@ def export_scenario_pipe(stream,policy_path,policy_sha,source_id,output,*,max_ou
     kind,payload=read_frame(stream)
     header=pipe_header(policy,digest,rule)
     require(kind==b'H' and strict_json(payload)==header,'SCENARIO_PIPE_HEADER_BINDING')
-    output.mkdir();counts=Counter();families=Counter();running=hashlib.sha256();total=0
+    output.mkdir()
+    counts=Counter()
+    families=Counter()
+    running=hashlib.sha256()
+    total=0
+
     try:
         while True:
             kind,payload=read_frame(stream)
             if kind==b'E':
-                trailer=strict_json(payload);break
+                trailer=strict_json(payload)
+                break
             require(kind==b'T' and len(payload)>880,'SCENARIO_TENSOR_FRAME')
             metadata=strict_json(payload[880:])
             tensor=FlowTensor((20,11,1),payload[:880],canonical_bytes(metadata['core']))
             require(metadata==label_tensor(tensor,policy,digest,rule),'SCENARIO_METADATA_BINDING')
-            total+=1;require(total<=rule['records'],'SCENARIO_TENSOR_COUNT_CAP')
+            total+=1
+            require(total<=rule['records'],'SCENARIO_TENSOR_COUNT_CAP')
             running.update(b'T'+payload)
-            writer.add(tensor,metadata);counts[str(metadata['y'])]+=1;families[metadata['attack_type']]+=1
-            if progress and total%4096==0:progress('scenario_hdf5',total)
+            writer.add(tensor,metadata)
+            counts[str(metadata['y'])]+=1
+            families[metadata['attack_type']]+=1
+            if progress and total%4096==0:
+                progress('scenario_hdf5',total)
         require(stream.read(1)==b'','SCENARIO_TRAILING_BYTES')
         validate_completion(trailer,digest,rule,total,running.hexdigest())
-        writer.flush();writer.seal();writer.guard();require(writer.count>0,'NO_ELIGIBLE_SCENARIO_FLOWS')
+        writer.flush()
+        writer.seal()
+        writer.guard()
+        require(writer.count>0,'NO_ELIGIBLE_SCENARIO_FLOWS')
         result=dict(format=FORMAT,status='COMPLETE_SCENARIO_FLOW_SHARDS',samples=writer.count,
             shape=[writer.count,20,11,1],shards=writer.shards,label_counts=dict(counts),
             attack_type_counts=dict(families),label_provenance=PROVENANCE,
@@ -144,16 +168,19 @@ def export_scenario_pipe(stream,policy_path,policy_sha,source_id,output,*,max_ou
             required_before_training='GLOBAL_PARENT_CONNECTION_AND_EXACT_TENSOR_DEDUP_AUDIT; VALIDATION_FROM_TRAIN_ONLY',
             label_policy='APPROVED_CAPTURE_SCENARIO; ALL_REAL_PACKETS; QUARANTINED_WINDOWS_EXCLUDED',
             stream_completion=trailer)
-        with (output/'manifest.json').open('xb') as f:f.write(canonical_bytes(result))
+        with (output/'manifest.json').open('xb') as f:
+            f.write(canonical_bytes(result))
         return result
     except BaseException as error:
         writer.close_failed()
-        with (output/'FAILED.json').open('xb') as f:f.write(canonical_bytes(dict(
+        with (output/'FAILED.json').open('xb') as f:
+            f.write(canonical_bytes(dict(
             status='FAILED_RETAINED',error=str(error) or type(error).__name__,automatic_cleanup=False,training=False)))
         raise
 
 
 class ScenarioShardReader(FlowShardReader):
+    """Verify scenario-specific source identity and label policy before yielding shard batches."""
     format=FORMAT
     provenance=PROVENANCE
     completion_status='COMPLETE_SCENARIO_FLOW_SHARDS'
@@ -164,7 +191,8 @@ class ScenarioShardReader(FlowShardReader):
         super().__init__(directory)
 
     def _manifest_scope(self,m):
-        rule=select_source(self.policy,m['source_id']);self.rule=rule
+        rule=select_source(self.policy,m['source_id'])
+        self.rule=rule
         require(m['source']==rule and m['policy_sha256']==self.policy_sha
                 and m['dataset_id']==self.policy['dataset_id'] and m['split']=='PUBLISHER_'+rule['publisher_split'].upper()
                 and m['publisher_split']==rule['publisher_split'] and m['split_reassigned'] is False
@@ -177,14 +205,18 @@ class ScenarioShardReader(FlowShardReader):
 
     def batches(self,batch_size=64,*,metadata=False):
         require(type(metadata) is bool,'SCENARIO_METADATA_FLAG')
-        running=hashlib.sha256();total=0
+        running=hashlib.sha256()
+        total=0
         with closing(super().batches(batch_size,metadata=True)) as batches:
             for batch in batches:
                 for i,encoded in enumerate(batch['metadata']):
                     meta=strict_json(encoded.tobytes())
                     tensor=FlowTensor((20,11,1),batch['X'][i].astype('<f4',copy=False).tobytes(),canonical_bytes(meta['core']))
                     require(meta==label_tensor(tensor,self.policy,self.policy_sha,self.rule),'SCENARIO_ROW_LINEAGE')
-                    running.update(b'T'+tensor.tensor_bytes+canonical_bytes(meta));total+=1
-                if not metadata:batch.pop('metadata')
+                    running.update(b'T'+tensor.tensor_bytes+canonical_bytes(meta))
+                    total+=1
+                if not metadata:
+                    batch.pop('metadata')
                 yield batch
+
         validate_completion(self.manifest['stream_completion'],self.policy_sha,self.rule,total,running.hexdigest())

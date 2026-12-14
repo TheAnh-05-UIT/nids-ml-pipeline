@@ -20,11 +20,13 @@ def read_fixture(path):
         raise OrderingError('SYNTHETIC_FIXTURE_KEYS')
     if value['kind']!='synthetic_fixture' or type(value['packets']) is not list or not 1<=len(value['packets'])<=1024:
         raise OrderingError('BOUNDED_SYNTHETIC_FIXTURE_REQUIRED')
+
     validate_source(value['source'])
     return value
 
 
 def main(argv=None):
+    """Build or inspect a stable synthetic packet-ordering view."""
     parser = argparse.ArgumentParser(description='Synthetic stable packet ordering view; no PCAP, tensors or training.')
     sub = parser.add_subparsers(dest='command', required=True)
     create = sub.add_parser('build-synthetic')
@@ -36,6 +38,7 @@ def main(argv=None):
     preview.add_argument('--input', required=True)
     preview.add_argument('--limit', type=int, default=10)
     args = parser.parse_args(argv)
+
     try:
         if args.command=='build-synthetic':
             workspace = Path(__file__).resolve().parents[3]
@@ -67,4 +70,5 @@ def main(argv=None):
         return 2
 
 
-if __name__=='__main__': raise SystemExit(main())
+if __name__=='__main__':
+    raise SystemExit(main())

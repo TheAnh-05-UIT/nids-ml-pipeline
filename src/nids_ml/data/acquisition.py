@@ -27,6 +27,7 @@ RPC = 'https://www.kaggle.com/api/v1/datasets.DatasetApiService/DownloadDataset'
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Prevent a dataset request from following a redirect away from the admitted URL."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 

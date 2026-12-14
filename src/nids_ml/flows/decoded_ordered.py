@@ -41,15 +41,19 @@ def validate_tensor_bytes(shape,data,metadata,config,view):
     for key,value in dict(schema_version=VERSION,extractor_version='lucid-ordered-decoded-flow/3.0.0',
             input_kind='decoded_pcap',ordering_contract_version='decoded-processing-view/1.0.0').items():
         schema['properties'][key]['const']=value
+
     schema['properties']['decoder_contract_version']=dict(type='string',const='pcap-decoder/1.0.0')
     schema['required'].append('decoder_contract_version')
-    structural(metadata,schema);config=validate_configuration(config);validate_flow_view(view)
+    structural(metadata,schema)
+    config=validate_configuration(config)
+    validate_flow_view(view)
     validate_metadata_invariants(metadata,config,view)
     validate_tensor_layout(shape,data,metadata,config)
 
 
 @dataclass(frozen=True)
 class DecodedOrderedReceipt:
+    """Describe one decoded source record's disposition in the ordered flow stream."""
     receipt:object
     processing_index:int
     processing_view_sha256:str
@@ -65,12 +69,14 @@ class DecodedOrderedReceipt:
 
 @dataclass(frozen=True)
 class DecodedOrderedTensor:
+    """Carry the retained flow tensor and its decoded source lineage."""
     shape:tuple
     tensor_bytes:bytes
     metadata_json:bytes
 
     @property
-    def metadata(self):return json.loads(self.metadata_json)
+    def metadata(self):
+        return json.loads(self.metadata_json)
 
     def to_dict(self):
         return dict(kind='decoded_ordered_flow_tensor',schema_version=VERSION,shape=list(self.shape),dtype='<f4',
@@ -79,6 +85,7 @@ class DecodedOrderedTensor:
 
 @dataclass(frozen=True)
 class DecodedExtractionComplete:
+    """Record completion after traversing all decoded references in the admitted scope."""
     stats_json:bytes
 
     def to_dict(self):

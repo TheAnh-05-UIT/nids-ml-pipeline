@@ -15,25 +15,38 @@ RECEIPT_KEYS=set(('kind capture flow_tuple window_index timestamp_ns retained un
     'label_status schema_version source_packet_ordinal source_packet_sha256 processing_index processing_view_sha256').split())
 COMPLETION_KEYS={'kind','schema_version','status','stats','real_data_export','HDF5_integration'}
 
+
 class Ledger:
-    """Tối đa 128 flows đang chờ, 10k source hashes, 4096 flow IDs; không giữ mọi packet."""
+    """Replay packet receipts and tensor evidence to verify ordered export completeness and lineage."""
+
     def __init__(self,manifest):
         self.manifest=validate_manifest(manifest)
-        self.view=self.manifest['processing_view'];self.config=self.manifest['extraction_configuration']
+        self.view=self.manifest['processing_view']
+        self.config=self.manifest['extraction_configuration']
         require(self.view['record_count']<=MAX_RECEIPTS,'ORDERED_RECEIPT_LIMIT')
-        self.n=self.config['tensor_shape'][0];self.count=self.samples=self.overflow=self.windows=0
-        self.anchor=None;self.window=0;self.previous=None;self.pending={};self.seen=set();self.sources={}
-        self.complete=False;self.digest=hashlib.sha256(b'nids-processing-order/1\0')
+        self.n=self.config['tensor_shape'][0]
+        self.count=self.samples=self.overflow=self.windows=0
+        self.anchor=None
+        self.window=0
+        self.previous=None
+        self.pending={}
+        self.seen=set()
+        self.sources={}
+        self.complete=False
+        self.digest=hashlib.sha256(b'nids-processing-order/1\0')
         self.digest.update(hashlib.sha256(canonical_bytes(self.view['source'])).digest())
 
     def receipt(self,value):
+        """Check the next packet receipt against source position, processing order, and window state."""
         bounded_json(value)
         require(not self.complete and type(value) is dict and set(value)==RECEIPT_KEYS,'ORDERED_RECEIPT_SCHEMA_OR_AFTER_COMPLETE')
         require(value['kind']=='ordered_packet_receipt' and value['schema_version']=='2.0.0'
                 and value['label_status']=='UNKNOWN','ORDERED_RECEIPT_VERSION_OR_LABEL')
         require(value['capture']==self.view['source']['capture'] and
                 value['processing_view_sha256']==self.view['processing_order_sha256'],'RECEIPT_CONTEXT_OR_VIEW')
-        index=value['processing_index'];ordinal=value['source_packet_ordinal'];time=value['timestamp_ns']
+        index=value['processing_index']
+        ordinal=value['source_packet_ordinal']
+        time=value['timestamp_ns']
         require(type(index) is int and index==self.count+1,'RECEIPT_PROCESSING_INDEX')
         first=self.view['source']['source_first_ordinal']
         require(type(ordinal) is int and first<=ordinal<first+self.view['record_count']
@@ -52,10 +65,14 @@ class Ledger:
         require(flow[4]!=1 or flow[1]==flow[3]==0,'RECEIPT_ICMP_PORTS')
         require(type(value['retained']) is bool and type(value['unknown_protocol_tokens']) is list
                 and all(type(v) is str for v in value['unknown_protocol_tokens']),'RECEIPT_FIELD_TYPES')
-        if self.anchor is None:self.anchor=time;self.windows=1
+        if self.anchor is None:
+            self.anchor=time
+            self.windows=1
         elif time>self.anchor+self.config['window_ns']:
             require(not self.pending,'PREVIOUS_WINDOW_TENSORS_MISSING')
-            self.anchor=time;self.window+=1;self.windows+=1
+            self.anchor=time
+            self.window+=1
+            self.windows+=1
         require(type(value['window_index']) is int and value['window_index']==self.window,'RECEIPT_WINDOW_INDEX')
         group=(self.window,*flow)
         require(group not in self.seen,'RECEIPT_AFTER_FLOW_TENSOR')
@@ -68,18 +85,34 @@ class Ledger:
         retained=state['count']<self.n
         require(value['retained'] is retained,'RECEIPT_RETAINED_MASK')
         reference={k:value[k] for k in ('processing_index','source_packet_ordinal','timestamp_ns','source_packet_sha256','capture')}
-        refbytes=canonical_bytes(reference)+b'\n';packet_hash=bytes.fromhex(value['source_packet_sha256'])
-        state['full'].update(packet_hash);state['refs'].update(refbytes)
-        if retained:state['ordinals'].append(ordinal);state['indices'].append(index)
-        else:state['overflow'].update(packet_hash);state['overflow_refs'].update(refbytes);self.overflow+=1
-        state['count']+=1;state['last']=ordinal;state['last_time']=time;state['last_index']=index
-        state['min']=min(state['min'],ordinal);state['max']=max(state['max'],ordinal)
-        self.count+=1;require(self.count<=MAX_RECEIPTS and self.count<=self.view['record_count'],'ORDERED_RECEIPT_LIMIT')
-        self.sources[ordinal]=packet_hash;self.digest.update(refbytes);self.previous=key
+        refbytes=canonical_bytes(reference)+b'\n'
+        packet_hash=bytes.fromhex(value['source_packet_sha256'])
+        state['full'].update(packet_hash)
+        state['refs'].update(refbytes)
+        if retained:
+            state['ordinals'].append(ordinal)
+            state['indices'].append(index)
+        else:
+            state['overflow'].update(packet_hash)
+            state['overflow_refs'].update(refbytes)
+            self.overflow+=1
+        state['count']+=1
+        state['last']=ordinal
+        state['last_time']=time
+        state['last_index']=index
+        state['min']=min(state['min'],ordinal)
+        state['max']=max(state['max'],ordinal)
+        self.count+=1
+        require(self.count<=MAX_RECEIPTS and self.count<=self.view['record_count'],'ORDERED_RECEIPT_LIMIT')
+        self.sources[ordinal]=packet_hash
+        self.digest.update(refbytes)
+        self.previous=key
 
     def tensor(self,tensor,state):
+        """Check the emitted tensor against the accumulated receipt evidence and return its digest."""
         require(not self.complete and type(tensor) is OrderedFlowTensor,'ORDERED_TENSOR_TYPE_OR_AFTER_COMPLETE')
-        meta=tensor.metadata;bounded_json(meta)
+        meta=tensor.metadata
+        bounded_json(meta)
         validate_tensor_bytes(tensor.shape,tensor.tensor_bytes,meta,self.config,self.view)
         group=(meta['window_index'],*meta['flow_tuple'])
         require(group in self.pending and group not in self.seen,'TENSOR_MISSING_RECEIPTS_OR_DUPLICATE')
@@ -92,11 +125,14 @@ class Ledger:
             full_processing_digest=s['refs'].hexdigest(),overflow_processing_digest=s['overflow_refs'].hexdigest())
         require(all(canonical_bytes(meta[k])==canonical_bytes(v) for k,v in expected.items()),'TENSOR_RECEIPT_LINEAGE_MISMATCH')
         result=sample_hash(tensor,state)
-        del self.pending[group];self.seen.add(group);self.samples+=1
+        del self.pending[group]
+        self.seen.add(group)
+        self.samples+=1
         require(self.samples<=MAX_SAMPLES,'ORDERED_SAMPLE_LIMIT')
         return result
 
     def finish(self,value):
+        """Verify the terminal event against all replayed counts and hashes before marking completion."""
         bounded_json(value)
         require(not self.complete and type(value) is dict and set(value)==COMPLETION_KEYS,'COMPLETION_SCHEMA_OR_DUPLICATE')
         require(value['kind']=='ordered_stream_complete' and value['schema_version']=='2.0.0'
@@ -105,9 +141,12 @@ class Ledger:
         require(not self.pending and self.samples>0 and self.count==self.view['record_count'],'INCOMPLETE_FLOW_STREAM')
         require(self.digest.hexdigest()==self.view['processing_order_sha256'],'RECEIPT_VIEW_DIGEST_MISMATCH')
         source_digest=hashlib.sha256(b'nids-source-order/1\0')
-        for ordinal in sorted(self.sources):source_digest.update(self.sources[ordinal])
+
+        for ordinal in sorted(self.sources):
+            source_digest.update(self.sources[ordinal])
         require(source_digest.hexdigest()==self.view['source']['expected_source_order_sha256'],'RECEIPT_SOURCE_DIGEST_MISMATCH')
-        stats=value['stats'];require(type(stats) is dict,'COMPLETION_STATS')
+        stats=value['stats']
+        require(type(stats) is dict,'COMPLETION_STATS')
         expected=dict(input_packets=self.count,accepted_packets=self.count,emitted_receipts=self.count,
             emitted_tensors=self.samples,overflow_packets=self.overflow,windows=self.windows,
             active_flows=0,retained_buffer_bytes=0,lineage_buffer_bytes=0,status='COMPLETE',

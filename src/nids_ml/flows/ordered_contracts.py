@@ -38,6 +38,7 @@ CONFIG_SCHEMA=dict(**{'$schema':'https://json-schema.org/draft/2020-12/schema'},
     title='Ordered-flow synthetic configuration v2; capture-order defaults unchanged',
     type='object',enum=[configuration(p) for p in sorted(PROFILES)])
 
+
 def _const(value):
     return dict(type='boolean' if type(value) is bool else 'string',const=value)
 
@@ -72,8 +73,11 @@ METADATA_SCHEMA=dict(**{'$schema':'https://json-schema.org/draft/2020-12/schema'
 
 def validate_metadata(value, config, view):
     """Kiểm invariants mới; source ordinals có thể giảm, processing indices thì không."""
-    try:structural(value,METADATA_SCHEMA)
-    except (ValueError,TypeError) as error:raise ExtractionError('ORDERED_METADATA_SCHEMA:'+str(error)) from error
+    try:
+        structural(value,METADATA_SCHEMA)
+    except (ValueError,TypeError) as error:
+        raise ExtractionError('ORDERED_METADATA_SCHEMA:'+str(error)) from error
+
     config=validate_configuration(config)
     return validate_metadata_invariants(value,config,view)
 
@@ -82,17 +86,23 @@ def validate_metadata_invariants(value,config,view):
     """Share lineage checks after each version has validated its own schema/config.
     Dùng chung kiểm lineage sau khi mỗi version kiểm schema/config riêng.
     """
-    source=view['source'];start=source['source_first_ordinal'];end=start+view['record_count']-1
-    n=config['tensor_shape'][0];count=value['retained_packet_count'];real=value['real_packet_count']
+    source=view['source']
+    start=source['source_first_ordinal']
+    end=start+view['record_count']-1
+    n=config['tensor_shape'][0]
+    count=value['retained_packet_count']
+    real=value['real_packet_count']
     def require(ok,reason):
-        if not ok:raise ExtractionError(reason)
+        if not ok:
+            raise ExtractionError(reason)
     require(value['capture']==source['capture'],'ORDERED_CAPTURE_MISMATCH')
     require(value['profile']==config['profile'] and value['configuration_sha256']==hashlib.sha256(canonical_bytes(config)).hexdigest(),
             'ORDERED_CONFIG_BINDING')
     require(value['processing_view_sha256']==view['processing_order_sha256'],'ORDERED_VIEW_BINDING')
     require(count==min(n,real) and value['overflow_packet_count']==real-count,'ORDERED_PACKET_COUNTS')
     require(value['forward_packet_count']+value['reverse_packet_count']==real,'ORDERED_DIRECTION_COUNTS')
-    ordinals=value['retained_ordinals'];indices=value['retained_processing_indices']
+    ordinals=value['retained_ordinals']
+    indices=value['retained_processing_indices']
     require(len(ordinals)==len(indices)==count and len(set(ordinals))==count,'ORDERED_RETAINED_LINEAGE')
     require(all(start<=v<=end for v in ordinals),'SOURCE_ORDINAL_RANGE')
     require(all(a<b for a,b in zip(indices,indices[1:])),'PROCESSING_INDEX_REGRESSION')
@@ -115,13 +125,16 @@ def validate_metadata_invariants(value,config,view):
         require(value['overflow_packet_digest']==hashlib.sha256(b'').hexdigest() and
                 value['overflow_processing_digest']==hashlib.sha256(b'').hexdigest(),'EMPTY_OVERFLOW_DIGEST')
     first=value['first_observed_tuple']
+
     try:
         require(all(type(first[i]) is str and str(ipaddress.IPv4Address(first[i]))==first[i] for i in (0,2)),
                 'ORDERED_FLOW_IPS')
         require(all(type(first[i]) is int and 0<=first[i]<=65535 for i in (1,3)) and
                 type(first[4]) is int and first[4] in (1,6,17),'ORDERED_FLOW_PORTS_PROTOCOL')
-    except (ValueError,TypeError) as error:raise ExtractionError('ORDERED_FLOW_IDENTITY') from error
-    if first[4]==1:require(first[1]==first[3]==0,'ORDERED_ICMP_PORTS')
+    except (ValueError,TypeError) as error:
+        raise ExtractionError('ORDERED_FLOW_IDENTITY') from error
+    if first[4]==1:
+        require(first[1]==first[3]==0,'ORDERED_ICMP_PORTS')
     ends=sorted(((first[0],first[1]),(first[2],first[3])))
     require(canonical_bytes(value['flow_tuple'])==canonical_bytes(
         [ends[0][0],ends[0][1],ends[1][0],ends[1][1],first[4]]),'ORDERED_CANONICAL_FLOW')
@@ -137,10 +150,12 @@ def validate_tensor_layout(shape,data,metadata,config):
     """Shared finite/normalization/padding checks; no input-scope coercion.
     Kiểm finite/normalization/padding dùng chung; không đổi scope đầu vào.
     """
-    n=config['tensor_shape'][0];count=metadata['retained_packet_count']
+    n=config['tensor_shape'][0]
+    count=metadata['retained_packet_count']
     if (type(shape) is not tuple or any(type(v) is not int for v in shape)
             or shape!=(n,11,1) or type(data) is not bytes or len(data)!=n*44):
         raise ExtractionError('ORDERED_TENSOR_SHAPE_OR_BYTES')
+
     values=[v[0] for v in struct.iter_unpack('<f',data)]
     if not all(math.isfinite(v) and 0<=v<=1 for v in values) or any(values[count*11:]):
         raise ExtractionError('ORDERED_NONFINITE_NORMALIZATION_OR_PADDING')
